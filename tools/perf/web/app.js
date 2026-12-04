@@ -22,16 +22,33 @@ document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () 
 const PALETTE = ["#4f8cff", "#34d399", "#fbbf24", "#ff5d5d", "#a78bfa", "#22d3ee", "#f472b6", "#fb923c"];
 const chartState = new Map();   // canvasId -> {series, t0, unit}
 
+// 画布尺寸只由「父容器」决定,绝不读 canvas 自身宽度:
+// canvas 是替换元素,其 width 属性会参与 grid/flex 的 min-content 计算,
+// 一旦用 clientWidth 回写 width 就会形成正反馈,列宽被无限撑大(图表越跑越长)。
+function chartSize(canvas) {
+  const host = canvas.parentElement;
+  const cs = host ? getComputedStyle(host) : null;
+  const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 0;
+  const avail = host ? host.clientWidth - padX : 0;
+  const w = Math.max(160, Math.floor(avail || 400));
+  const h = parseInt(canvas.dataset.h || canvas.getAttribute("height"), 10) || 140;
+  return { w, h };
+}
+
 function drawChart(canvas, series, opts) {
   opts = opts || {};
+  if (!canvas.dataset.h) canvas.dataset.h = canvas.getAttribute("height") || "140";
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth || 400, h = parseInt(canvas.getAttribute("height"), 10) || 140;
-  canvas.width = w * dpr; canvas.height = h * dpr;
+  const { w, h } = chartSize(canvas);
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+  canvas.style.width = w + "px";
   canvas.style.height = h + "px";
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  const padL = 40, padR = 8, padT = 16, padB = 18;
+  const padL = 40, padR = 8, padT = 16, padB = 22;
   const iw = Math.max(10, w - padL - padR), ih = Math.max(10, h - padT - padB);
   let maxV = opts.maxHint || 0, n = 0;
   series.forEach((s) => { n = Math.max(n, s.values.length); s.values.forEach((v) => { if (v != null && v > maxV) maxV = v; }); });
@@ -47,8 +64,24 @@ function drawChart(canvas, series, opts) {
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
     ctx.fillText(fmt(maxV - span * i / 4, maxV < 10 ? 1 : 0), 4, y + 3);
   }
-  const xs = (i) => padL + (n <= 1 ? iw / 2 : iw * i / (n - 1));
+  // X 轴按「时间窗口」等分,而不是按点数铺开:窗口固定,曲线向左滚动
+  const times = opts.times || null;
+  const tEnd = opts.winEnd != null ? opts.winEnd
+    : (times && times.length ? times[times.length - 1] : (n - 1));
+  const tStart = opts.t0 != null ? opts.t0 : (times && times.length ? times[0] : 0);
+  const tSpan = Math.max(1e-6, tEnd - tStart);
+  const xs = times
+    ? (i) => padL + iw * ((times[i] - tStart) / tSpan)
+    : (i) => padL + (n <= 1 ? iw / 2 : iw * i / (n - 1));
   const ys = (v) => padT + ih * (1 - (v - lo) / span);
+  // 时间刻度
+  ctx.fillStyle = "#6b7590";
+  for (let i = 0; i <= 3; i++) {
+    const tv = tStart + tSpan * i / 3;
+    const x = padL + iw * i / 3;
+    const lab = times ? fmt(tv, 0) + "s" : "#" + Math.round(tv);
+    ctx.fillText(lab, Math.min(w - padR - 22, Math.max(padL - 6, x - 8)), h - 6);
+  }
   series.forEach((s, si) => {
     ctx.strokeStyle = s.color || PALETTE[si % PALETTE.length];
     ctx.lineWidth = 1.6; ctx.beginPath();
@@ -71,7 +104,10 @@ function drawChart(canvas, series, opts) {
     ctx.fillText(label, lx + 11, 9);
     lx += 16 + ctx.measureText(label).width;
   });
-  chartState.set(canvas.id, { series, n, padL, padT, iw, ih, xs, ys, unit: opts.unit || "", t0: opts.t0 || 0 });
+  chartState.set(canvas.id, {
+    series, n, padL, padT, iw, ih, xs, ys, unit: opts.unit || "",
+    times, tStart, tSpan, offset: opts.offset || 0,
+  });
 }
 
 // 游标 tooltip
@@ -82,14 +118,25 @@ document.querySelectorAll("canvas").forEach((cv) => {
     if (!st || !st.n) { tip.style.display = "none"; return; }
     const rect = cv.getBoundingClientRect();
     const x = e.clientX - rect.left;
-    let idx = Math.round((x - st.padL) / (st.iw || 1) * (st.n - 1));
+    let idx;
+    if (st.times && st.times.length) {
+      const tv = st.tStart + (x - st.padL) / (st.iw || 1) * st.tSpan;
+      idx = 0; let best = Infinity;
+      for (let i = 0; i < st.times.length; i++) {
+        const d = Math.abs(st.times[i] - tv);
+        if (d < best) { best = d; idx = i; }
+      }
+    } else {
+      idx = Math.round((x - st.padL) / (st.iw || 1) * (st.n - 1));
+    }
     idx = Math.max(0, Math.min(st.n - 1, idx));
     const rows = st.series.map((s, si) => {
       const v = s.values[idx];
       const c = s.color || PALETTE[si % PALETTE.length];
       return `<div><span style="color:${c}">■</span> ${esc(s.name)}: <b>${fmt(v, 2)}</b>${esc(st.unit)}</div>`;
     }).join("");
-    tip.innerHTML = `<div class="muted">#${idx}</div>${rows}`;
+    const head = st.times ? `+${fmt(st.times[idx], 1)}s · #${st.offset + idx}` : `#${st.offset + idx}`;
+    tip.innerHTML = `<div class="muted">${head}</div>${rows}`;
     tip.style.display = "block";
     tip.style.left = Math.min(window.innerWidth - 220, e.clientX + 14) + "px";
     tip.style.top = (e.clientY + 14) + "px";
@@ -140,6 +187,33 @@ function collectThresholds() {
 
 // ---------------- 采集 ----------------
 let sid = null, samples = [], since = 0, pollTimer = null, meta = null;
+// 前端只保留最近 MAX_SAMPLES 个样本用于实时渲染(完整数据由服务端归档),
+// 图表再按「时间窗口」裁剪,保证长时间采集下内存与画布宽度都恒定。
+const MAX_SAMPLES = 3600;
+let droppedBase = 0;      // 已被丢弃的样本数,用于 tooltip 全局序号
+let sessionT0 = null;     // 会话首样本时间戳(丢弃后仍保持相对时间正确)
+let renderPending = false;
+
+function windowSeconds() {
+  const el = $("chartWin");
+  const v = el ? parseInt(el.value, 10) : 120;
+  return Number.isFinite(v) && v > 0 ? v : 0;   // 0 = 全量(仍受 MAX_SAMPLES 限制)
+}
+function pushSamples(list) {
+  if (!list || !list.length) return;
+  if (sessionT0 == null) sessionT0 = list[0].ts;
+  samples = samples.concat(list);
+  if (samples.length > MAX_SAMPLES) {
+    const cut = samples.length - MAX_SAMPLES;
+    samples = samples.slice(cut);
+    droppedBase += cut;
+  }
+}
+function scheduleRender() {
+  if (renderPending) return;
+  renderPending = true;
+  requestAnimationFrame(() => { renderPending = false; renderLive(); });
+}
 
 $("startBtn").addEventListener("click", async () => {
   const body = {
@@ -151,6 +225,7 @@ $("startBtn").addEventListener("click", async () => {
   const r = await post("/api/start", body);
   if (r.error) { $("runState").textContent = "启动失败:" + r.error; return; }
   sid = r.id; samples = []; since = 0; meta = null;
+  droppedBase = 0; sessionT0 = null; chartState.clear();
   $("alertList").innerHTML = '<div class="muted">暂无告警</div>';
   $("startBtn").disabled = true; $("stopBtn").disabled = false;
   $("runState").textContent = "采集中 " + sid;
@@ -170,13 +245,13 @@ async function poll() {
   const r = await api(`/api/session?id=${encodeURIComponent(sid)}&since=${since}`);
   if (r.error) { $("runState").textContent = r.error; clearInterval(pollTimer); return; }
   meta = r.meta || meta || {};
-  if (r.samples && r.samples.length) { samples = samples.concat(r.samples); since += r.samples.length; }
-  renderLive();
+  if (r.samples && r.samples.length) { pushSamples(r.samples); since += r.samples.length; }
+  scheduleRender();
   renderAlerts(meta.alerts || []);
   if (meta.status !== "running") {
     clearInterval(pollTimer); pollTimer = null;
     $("startBtn").disabled = false; $("stopBtn").disabled = true;
-    $("runState").textContent = `${meta.status}${meta.error ? " · " + meta.error : ""} · 共 ${samples.length} 样本`;
+    $("runState").textContent = `${meta.status}${meta.error ? " · " + meta.error : ""} · 共 ${droppedBase + samples.length} 样本`;
     loadSessions();
   }
 }
@@ -200,41 +275,68 @@ function renderLive() {
   const pm = last.pkg_mem || {};
   $("cPss").textContent = pm.total_pss_kb ? fmt(pm.total_pss_kb / 1024) + "MB" : "-";
   $("cPsi").textContent = fmt((last.psi || {}).cpu_some_avg10, 2);
-  const dur = samples.length > 1 ? samples[samples.length - 1].ts - samples[0].ts : 0;
-  $("cN").textContent = `${samples.length} / ${fmt(dur, 0)}s`;
+  const t0 = sessionT0 != null ? sessionT0 : samples[0].ts;
+  const elapsed = last.ts - t0;
+  $("cN").textContent = `${droppedBase + samples.length} / ${fmt(elapsed, 0)}s`;
 
-  const S = (fn) => samples.map(fn);
+  // ---- 有界滚动窗口:只渲染最近 winSec 秒,且点数上限 MAX_POINTS ----
+  const winSec = windowSeconds();
+  let view = samples;
+  if (winSec > 0) {
+    const cutTs = last.ts - winSec;
+    let i = samples.length - 1;
+    while (i > 0 && samples[i - 1].ts >= cutTs) i--;
+    view = samples.slice(i);
+  }
+  const MAX_POINTS = 240;
+  let offset = droppedBase + (samples.length - view.length);
+  if (view.length > MAX_POINTS) {
+    const step = Math.ceil(view.length / MAX_POINTS);
+    const thin = [];
+    for (let i = 0; i < view.length; i += step) thin.push(view[i]);
+    if (thin[thin.length - 1] !== view[view.length - 1]) thin.push(view[view.length - 1]);
+    view = thin;
+  }
+  const times = view.map((s) => s.ts - t0);
+  // 固定时间轴:窗口未满时右侧留白,曲线从右往左生长,不会随时间被拉长
+  const axisEnd = winSec > 0 ? Math.max(winSec, elapsed) : Math.max(elapsed, 1e-6);
+  const axisStart = winSec > 0 ? axisEnd - winSec : 0;
+  const CO = { times, t0: axisStart, offset, winEnd: axisEnd };
+  const S = (fn) => view.map(fn);
+  const winTxt = $("winInfo");
+  if (winTxt) winTxt.textContent = `显示 ${view.length} 点 / ${winSec > 0 ? "最近 " + winSec + "s" : "全量"} · 累计 ${droppedBase + samples.length} 样本`;
+
   drawChart($("chCpu"), [
     { name: "总占用", values: S((s) => (s.cpu_total || {}).total) },
     { name: "user", values: S((s) => (s.cpu_total || {}).user) },
     { name: "sys", values: S((s) => (s.cpu_total || {}).sys) },
     { name: "iowait", values: S((s) => (s.cpu_total || {}).iowait) },
-  ], { maxHint: 100, unit: "%" });
-  drawChart($("chMem"), [{ name: "内存占用", values: S((s) => memPct(s.mem)) }], { maxHint: 100, unit: "%" });
-  const nc = Math.max(0, ...samples.map((s) => (s.cpu_cores || []).length));
+  ], Object.assign({ maxHint: 100, unit: "%" }, CO));
+  drawChart($("chMem"), [{ name: "内存占用", values: S((s) => memPct(s.mem)) }], Object.assign({ maxHint: 100, unit: "%" }, CO));
+  const nc = Math.max(0, ...view.map((s) => (s.cpu_cores || []).length));
   drawChart($("chCores"), Array.from({ length: Math.min(nc, 8) }, (_, i) => ({
     name: "core" + i, values: S((s) => (s.cpu_cores || [])[i]),
-  })), { maxHint: 100, unit: "%" });
-  drawChart($("chTemp"), [{ name: "最高温", values: S((s) => (s.thermal || []).length ? Math.max(...s.thermal.map((z) => z.temp)) : null) }], { unit: "°C" });
+  })), Object.assign({ maxHint: 100, unit: "%" }, CO));
+  drawChart($("chTemp"), [{ name: "最高温", values: S((s) => (s.thermal || []).length ? Math.max(...s.thermal.map((z) => z.temp)) : null) }], Object.assign({ unit: "°C" }, CO));
   drawChart($("chFps"), [
     { name: "FPS", values: S((s) => (s.gfx || {}).fps_est) },
     { name: "卡顿率%", values: S((s) => (s.gfx || {}).delta_janky_pct), color: "#ff5d5d" },
-  ]);
+  ], Object.assign({}, CO));
   drawChart($("chPsi"), [
     { name: "cpu some", values: S((s) => (s.psi || {}).cpu_some_avg10) },
     { name: "memory some", values: S((s) => (s.psi || {}).memory_some_avg10) },
     { name: "io full", values: S((s) => (s.psi || {}).io_full_avg10) },
-  ]);
+  ], Object.assign({}, CO));
   drawChart($("chPss"), [
     { name: "PSS总", values: S((s) => (s.pkg_mem || {}).total_pss_kb ? s.pkg_mem.total_pss_kb / 1024 : null) },
     { name: "Java堆", values: S((s) => kbMb((s.pkg_mem || {}).java_heap_kb)) },
     { name: "Native堆", values: S((s) => kbMb((s.pkg_mem || {}).native_heap_kb)) },
     { name: "图形", values: S((s) => kbMb((s.pkg_mem || {}).graphics_kb)) },
-  ], { unit: "MB" });
-  const nf = Math.max(0, ...samples.map((s) => (s.cpu_freq_mhz || []).length));
+  ], Object.assign({ unit: "MB" }, CO));
+  const nf = Math.max(0, ...view.map((s) => (s.cpu_freq_mhz || []).length));
   drawChart($("chFreq"), Array.from({ length: Math.min(nf, 8) }, (_, i) => ({
     name: "cpu" + i, values: S((s) => (s.cpu_freq_mhz || [])[i]),
-  })), { unit: "MHz" });
+  })), Object.assign({ unit: "MHz" }, CO));
   renderProcTable();
 }
 const kbMb = (v) => (v == null ? null : v / 1024);
@@ -243,7 +345,7 @@ function renderAlerts(alerts) {
   $("alertCount").textContent = alerts.length ? `(${alerts.length})` : "";
   if (!alerts.length) return;
   const show = alerts.slice(-60).reverse();
-  const t0 = samples.length ? samples[0].ts : 0;
+  const t0 = sessionT0 != null ? sessionT0 : (samples.length ? samples[0].ts : 0);
   $("alertList").innerHTML = show.map((a) =>
     `<div class="alert-item ${a.level === "high" ? "high" : "mid"}">
       <span class="at">+${fmt(a.ts - t0, 0)}s</span><span>${esc(a.msg)}</span></div>`).join("");
@@ -278,6 +380,8 @@ function renderProcTable() {
 }
 $("procFilter").addEventListener("input", renderProcTable);
 $("procSort").addEventListener("change", renderProcTable);
+$("chartWin").addEventListener("change", scheduleRender);
+window.addEventListener("resize", scheduleRender);
 
 async function openDrill(name) {
   drillName = name;
@@ -289,19 +393,29 @@ async function openDrill(name) {
 async function refreshDrill() {
   if (!drillName || !sid) return;
   const r = await api(`/api/trend?id=${encodeURIComponent(sid)}&name=${encodeURIComponent(drillName)}`);
-  const pts = r.points || [];
+  let pts = r.points || [];
+  if (pts.length > 240) {
+    const step = Math.ceil(pts.length / 240), thin = [];
+    for (let i = 0; i < pts.length; i += step) thin.push(pts[i]);
+    if (thin[thin.length - 1] !== pts[pts.length - 1]) thin.push(pts[pts.length - 1]);
+    pts = thin;
+  }
+  const base = sessionT0 != null ? sessionT0 : (samples.length ? samples[0].ts : (pts[0] || {}).ts || 0);
+  const times = pts.map((p) => (p.ts != null ? p.ts - base : null)).every((v) => v != null)
+    ? pts.map((p) => p.ts - base) : null;
+  const CO = times ? { times, t0: times[0] } : {};
   const V = (k) => pts.map((p) => p[k]);
-  drawChart($("dCpu"), [{ name: "CPU%(单核)", values: V("cpu") }], { unit: "%" });
-  drawChart($("dRss"), [{ name: "RSS MB", values: V("rss_mb") }], { unit: "MB" });
+  drawChart($("dCpu"), [{ name: "CPU%(单核)", values: V("cpu") }], Object.assign({ unit: "%" }, CO));
+  drawChart($("dRss"), [{ name: "RSS MB", values: V("rss_mb") }], Object.assign({ unit: "MB" }, CO));
   drawChart($("dThr"), [
     { name: "线程数", values: V("threads") },
     { name: "FD数", values: V("fd_count") },
-  ]);
+  ], Object.assign({}, CO));
   drawChart($("dIo"), [
     { name: "读 KB/s", values: V("read_kbps") },
     { name: "写 KB/s", values: V("write_kbps") },
     { name: "主缺页/s", values: V("majflt_ps"), color: "#ff5d5d" },
-  ]);
+  ], Object.assign({}, CO));
 }
 $("drillClose").addEventListener("click", () => {
   $("drillPanel").style.display = "none"; drillName = null; renderProcTable();
@@ -442,5 +556,19 @@ $("cmpBtn").addEventListener("click", async () => {
   await initThresholds();
   await loadSessions();
   setInterval(loadDevices, 15000);
-  window.addEventListener("resize", () => { if (samples.length) renderLive(); });
+  // 刷新页面后自动接管仍在运行的会话(避免"重开页面图表从零开始/无法停止")
+  try {
+    const list = await api("/api/sessions");
+    const arr = Array.isArray(list) ? list : (list.sessions || []);
+    const run = arr.find((s) => s.status === "running");
+    if (run) {
+      sid = run.id; samples = []; since = 0; meta = null;
+      droppedBase = 0; sessionT0 = null; chartState.clear();
+      $("startBtn").disabled = true; $("stopBtn").disabled = false;
+      $("runState").textContent = "已接管运行中的采集 " + sid;
+      clearInterval(pollTimer);
+      pollTimer = setInterval(poll, 1000);
+      poll();
+    }
+  } catch (e) { /* 忽略 */ }
 })();

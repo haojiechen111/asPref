@@ -43,14 +43,17 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.danger { background: var(--red); border-color: var(--red); color: #fff; }
 button.ghost, .btn.ghost { background: transparent; }
 button:disabled { opacity: .4; cursor: not-allowed; }
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; overflow: hidden; }
 .card .k { font-size: 12px; color: var(--muted); }
 .card .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.chart-box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+/* minmax(0,1fr) + min-width:0 是关键:canvas 的 width 属性会参与 min-content 计算,
+   若用 auto/minmax(380px,..) 会被画布反向撑宽,导致图表随采集时间无限延伸。 */
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+@media (max-width: 900px) { .charts { grid-template-columns: minmax(0, 1fr); } }
+.chart-box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; min-width: 0; overflow: hidden; }
 .chart-box h4 { margin: 2px 0 8px; font-size: 13px; color: var(--muted); font-weight: 500; }
-canvas { width: 100%; display: block; }
+canvas { display: block; max-width: 100%; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 500; font-size: 12px; }

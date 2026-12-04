@@ -54,6 +54,20 @@
     <div class="card"><div class="k">样本数 / 时长</div><div class="v" id="cN">0</div></div>
   </div>
 
+  <div class="panel row-between">
+    <h4 style="margin:0">实时曲线 · 固定窗口滚动(宽度恒定,不会越跑越长)</h4>
+    <div style="display:flex;gap:10px;align-items:center">
+      <span id="winInfo" class="muted"></span>
+      <select id="chartWin" title="图表显示的时间窗口">
+        <option value="60">最近 60s</option>
+        <option value="120" selected>最近 120s</option>
+        <option value="300">最近 5 分钟</option>
+        <option value="600">最近 10 分钟</option>
+        <option value="0">全量(抽稀)</option>
+      </select>
+    </div>
+  </div>
+
   <div class="charts">
     <div class="chart-box"><h4>整机 CPU %</h4><canvas id="chCpu" height="140"></canvas></div>
     <div class="chart-box"><h4>内存占用 %</h4><canvas id="chMem" height="140"></canvas></div>
