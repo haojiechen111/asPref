@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASPerf · Android 性能测试台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">ASPerf <span class="sub">Android 性能测试台</span></div>
+  <div class="dev-bar">
+    <select id="deviceSel"></select>
+    <button id="refreshDev" class="ghost">刷新设备</button>
+    <span id="devInfo" class="muted"></span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-tab="collect">实时采集</button>
+  <button class="tab" data-tab="history">历史会话</button>
+  <button class="tab" data-tab="compare">双次对比</button>
+</nav>
+
+<!-- ============ 实时采集 ============ -->
+<section id="tab-collect" class="tabpage active">
+  <div class="panel controls">
+    <label>采样间隔(s) <input id="interval" type="number" min="1" value="2"></label>
+    <label>时长(s,0=不限) <input id="duration" type="number" min="0" value="0"></label>
+    <label>目标包名(帧率/PSS) <input id="package" type="text" placeholder="com.example.app"></label>
+    <label>标签 <input id="label" type="text" placeholder="如: 冷启动-场景A"></label>
+    <label>深度采集进程数 <input id="topN" type="number" min="0" max="40" value="12"></label>
+    <label class="chk"><input id="deep" type="checkbox" checked> 进程 IO/FD/线程</label>
+    <button id="startBtn" class="primary">开始采集</button>
+    <button id="stopBtn" class="danger" disabled>停止</button>
+    <button id="thBtn" class="ghost">阈值设置</button>
+    <span id="runState" class="muted"></span>
+  </div>
+
+  <div class="panel" id="thPanel" style="display:none">
+    <div class="row-between"><h4>告警 / 准入阈值(留空使用默认)</h4>
+      <button id="thReset" class="ghost">恢复默认</button></div>
+    <div id="thGrid" class="th-grid"></div>
+  </div>
+
+  <div class="cards" id="liveCards">
+    <div class="card"><div class="k">整机 CPU</div><div class="v" id="cCpu">-</div></div>
+    <div class="card"><div class="k">内存占用</div><div class="v" id="cMem">-</div></div>
+    <div class="card"><div class="k">最高温度</div><div class="v" id="cTemp">-</div></div>
+    <div class="card"><div class="k">估算 FPS</div><div class="v" id="cFps">-</div></div>
+    <div class="card"><div class="k">周期卡顿率</div><div class="v" id="cJank">-</div></div>
+    <div class="card"><div class="k">应用 PSS</div><div class="v" id="cPss">-</div></div>
+    <div class="card"><div class="k">CPU 压力 avg10</div><div class="v" id="cPsi">-</div></div>
+    <div class="card"><div class="k">样本数 / 时长</div><div class="v" id="cN">0</div></div>
+  </div>
+
+  <div class="charts">
+    <div class="chart-box"><h4>整机 CPU %</h4><canvas id="chCpu" height="140"></canvas></div>
+    <div class="chart-box"><h4>内存占用 %</h4><canvas id="chMem" height="140"></canvas></div>
+    <div class="chart-box"><h4>每核 CPU %</h4><canvas id="chCores" height="140"></canvas></div>
+    <div class="chart-box"><h4>温度 °C</h4><canvas id="chTemp" height="140"></canvas></div>
+    <div class="chart-box"><h4>FPS / 卡顿率%</h4><canvas id="chFps" height="140"></canvas></div>
+    <div class="chart-box"><h4>PSI 压力 (avg10)</h4><canvas id="chPsi" height="140"></canvas></div>
+    <div class="chart-box"><h4>应用 PSS 细分 MB</h4><canvas id="chPss" height="140"></canvas></div>
+    <div class="chart-box"><h4>CPU 频率 MHz</h4><canvas id="chFreq" height="140"></canvas></div>
+  </div>
+
+  <div class="panel">
+    <div class="row-between"><h4>实时告警 <span id="alertCount" class="muted"></span></h4>
+      <button id="alertClear" class="ghost">清空显示</button></div>
+    <div id="alertList" class="alerts"><div class="muted">暂无告警</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="row-between">
+      <h4>进程资源排行(最新样本,CPU% 为单核口径)</h4>
+      <div>
+        <input id="procFilter" type="text" placeholder="过滤进程名…">
+        <select id="procSort">
+          <option value="cpu">按 CPU</option>
+          <option value="rss">按内存</option>
+          <option value="threads">按线程</option>
+          <option value="fd_count">按 FD</option>
+          <option value="read_kbps">按读 IO</option>
+          <option value="write_kbps">按写 IO</option>
+        </select>
+      </div>
+    </div>
+    <table id="procTable">
+      <thead><tr><th>PID</th><th>进程</th><th>CPU%(单核)</th><th>整机CPU%</th><th>RSS(MB)</th>
+        <th>线程</th><th>FD</th><th>主缺页/s</th><th>读KB/s</th><th>写KB/s</th><th>状态</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div class="muted" style="margin-top:6px">点击任意行可查看该进程的历史趋势下钻。</div>
+  </div>
+
+  <div class="panel" id="drillPanel" style="display:none">
+    <div class="row-between"><h4 id="drillTitle">进程趋势</h4>
+      <button id="drillClose" class="ghost">关闭</button></div>
+    <div class="charts">
+      <div class="chart-box"><h4>CPU %(单核口径)</h4><canvas id="dCpu" height="130"></canvas></div>
+      <div class="chart-box"><h4>RSS MB</h4><canvas id="dRss" height="130"></canvas></div>
+      <div class="chart-box"><h4>线程 / FD</h4><canvas id="dThr" height="130"></canvas></div>
+      <div class="chart-box"><h4>IO KB/s</h4><canvas id="dIo" height="130"></canvas></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 历史会话 ============ -->
+<section id="tab-history" class="tabpage">
+  <div class="panel">
+    <div class="row-between"><h4>会话列表</h4><button id="refreshSessions" class="ghost">刷新</button></div>
+    <table id="sessTable">
+      <thead><tr><th>ID</th><th>标签</th><th>设备</th><th>包名</th><th>间隔</th><th>样本</th><th>状态</th><th>开始时间</th><th>操作</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="panel" id="summaryPanel" style="display:none">
+    <div class="row-between">
+      <h4 id="sumTitle">会话统计</h4>
+      <div class="controls" style="gap:8px">
+        <label>区间起(s) <input id="rangeStart" type="number" min="0" placeholder="0"></label>
+        <label>区间止(s) <input id="rangeEnd" type="number" min="0" placeholder="末尾"></label>
+        <button id="rangeApply" class="ghost">应用区间</button>
+        <a id="exportLink" class="btn ghost" href="#">HTML 报告</a>
+        <a id="csvLink" class="btn ghost" href="#">CSV 数据</a>
+      </div>
+    </div>
+    <div id="verdictBox"></div>
+    <div id="sumSystem" class="cards"></div>
+    <h4>准入检查明细</h4>
+    <table id="checkTable">
+      <thead><tr><th>检查项</th><th>实测</th><th>阈值</th><th>结果</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <h4 style="margin-top:14px">进程资源排行(按 CPU 均值)</h4>
+    <table id="sumProcTable">
+      <thead><tr><th>进程</th><th>CPU均值%</th><th>CPU峰值%</th><th>整机CPU%</th><th>RSS均值MB</th>
+        <th>RSS峰值MB</th><th>RSS增长MB</th><th>线程峰值</th><th>FD峰值</th><th>读KB/s</th><th>写KB/s</th><th>疑似重启</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 双次对比 ============ -->
+<section id="tab-compare" class="tabpage">
+  <div class="panel controls">
+    <label>基准 A <select id="cmpA"></select></label>
+    <label>对比 B <select id="cmpB"></select></label>
+    <button id="cmpBtn" class="primary">生成对比</button>
+  </div>
+  <div class="panel" id="cmpResult" style="display:none">
+    <div id="cmpVerdict" class="row-between"></div>
+    <h4>整机指标对比(B − A)</h4>
+    <table id="cmpSysTable">
+      <thead><tr><th>指标</th><th>A</th><th>B</th><th>差值</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <h4>进程变化排行(按 CPU 均值差绝对值)</h4>
+    <table id="cmpProcTable">
+      <thead><tr><th>进程</th><th>ΔCPU均值%</th><th>ΔCPU峰值%</th><th>ΔRSS均值MB</th><th>ΔRSS峰值MB</th>
+        <th>Δ线程峰值</th><th>ΔFD峰值</th><th>Δ写KB/s</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<div id="tooltip" class="tooltip"></div>
+<footer class="muted">ASPerf · 本地服务 · 数据仅保存在 tools/perf/data/</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>

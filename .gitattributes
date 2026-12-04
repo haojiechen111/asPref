@@ -1,0 +1,11 @@
+# 统一换行,避免跨平台 checkout 后脚本无法执行
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
+*.png binary
+*.jpg binary
+*.jar binary
+*.apk binary
