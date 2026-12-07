@@ -110,7 +110,8 @@ kbd {
 /* ---------------- 指标卡 ---------------- */
 /* minmax(0,1fr) + min-width:0 是关键:canvas 的 width 属性会参与 min-content 计算,
    若用 auto/minmax(130px,..) 会被内容反向撑宽,导致布局随采集时间无限延伸。 */
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+/* auto-fill + 最小宽度下限:卡片数量多时自动换行,而不是被挤成极窄列导致标题/数值截断。 */
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(152px, 1fr)); gap: 10px; margin-bottom: 16px; }
 .card {
   position: relative; background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--r-lg); padding: 11px 13px; min-width: 0; overflow: hidden;
@@ -125,14 +126,28 @@ kbd {
 .card.lv-warn .v { color: var(--amber); }
 .card.lv-bad .v { color: var(--red); }
 .card .k { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.card .v { font-size: 21px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+.card .v { font-size: 21px; font-weight: 700; margin-top: 3px; font-variant-numeric: tabular-nums; letter-spacing: -.3px; overflow-wrap: anywhere; }
+/* 历史汇总卡数量多、标题长:允许两行完整显示,不再单行截断成「整…」 */
+#sumSystem .card .k { white-space: normal; line-height: 1.35; min-height: 32px; }
+#sumSystem .card .v { font-size: 18px; }
 /* sparkline 同样是 canvas:必须 max-width:100% + pointer-events:none,
    既防止 width 属性参与 min-content 撑宽卡片,也避免抢占主图 tooltip。 */
 .card .spark { display: block; width: 100%; max-width: 100%; height: 22px; margin-top: 4px; opacity: .85; pointer-events: none; }
 
 /* ---------------- 图表 ---------------- */
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: var(--gap); margin-bottom: 16px; }
+/* 图表按最小宽度换行:宽屏两列、超宽三列、窄屏单列,永不把多张图挤在一行。 */
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: var(--gap); margin-bottom: 16px; }
 @media (max-width: 900px) { .charts { grid-template-columns: minmax(0, 1fr); } }
+.chart-box[hidden] { display: none; }
+.chart-pick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chart-pick label {
+  display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+  font-size: 12px; color: var(--muted); background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; transition: all .15s;
+}
+.chart-pick label:hover { border-color: var(--accent); color: var(--fg); }
+.chart-pick label.on { background: var(--sel); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.chart-pick input { accent-color: var(--accent); margin: 0; width: 12px; height: 12px; }
 .chart-box {
   background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg);
   padding: 10px 12px; min-width: 0; overflow: hidden; box-shadow: var(--shadow-sm);

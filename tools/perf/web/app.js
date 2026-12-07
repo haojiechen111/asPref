@@ -117,20 +117,41 @@ function chartSize(canvas) {
   return { w, h };
 }
 
+// 图例排版:按画布宽度自动换行,最多 3 行;超出部分以 "+N" 汇总,绝不重叠或截断。
+function layoutLegend(ctx, series, w) {
+  ctx.font = "10px system-ui";
+  const left = 40, right = 8, maxW = Math.max(40, w - left - right);
+  const items = [];
+  let x = left, row = 0, more = 0;
+  for (let i = 0; i < series.length; i++) {
+    const s = series[i];
+    const label = s.name.length > 18 ? s.name.slice(-18) : s.name;
+    const bw = 11 + ctx.measureText(label).width + 12;
+    if (x + bw > left + maxW && x > left) { row++; x = left; }
+    if (row >= 3) { more = series.length - i; break; }
+    items.push({ x, y: 9 + row * 13, label, color: s.color || PALETTE[i % PALETTE.length] });
+    x += bw;
+  }
+  return { items, rows: Math.min(3, row + 1), more, lastY: 9 + Math.min(2, row) * 13 };
+}
+
 function drawChart(canvas, series, opts) {
   opts = opts || {};
   if (!canvas.dataset.h) canvas.dataset.h = canvas.getAttribute("height") || "140";
   const dpr = window.devicePixelRatio || 1;
   const { w, h } = chartSize(canvas);
-  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d");
+  // 图例先排版:按可用宽度自动换行,行数决定画布高度与顶部留白 —— 不再截断/重叠。
+  const legend = layoutLegend(ctx, series, w);
+  const hh = h + Math.max(0, legend.rows - 1) * 13;   // 多行图例时按需增高,不挤压绘图区
+  const bw = Math.round(w * dpr), bh = Math.round(hh * dpr);
   if (canvas.width !== bw) canvas.width = bw;
   if (canvas.height !== bh) canvas.height = bh;
   canvas.style.width = w + "px";
-  canvas.style.height = h + "px";
-  const ctx = canvas.getContext("2d");
+  canvas.style.height = hh + "px";
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  const padL = 40, padR = 8, padT = 16, padB = 22;
+  ctx.clearRect(0, 0, w, hh);
+  const padL = 40, padR = 8, padT = 10 + legend.rows * 13, padB = 22;
   const iw = Math.max(10, w - padL - padR), ih = Math.max(10, h - padT - padB);
   let maxV = opts.maxHint || 0, n = 0;
   series.forEach((s) => { n = Math.max(n, s.values.length); s.values.forEach((v) => { if (v != null && v > maxV) maxV = v; }); });
@@ -163,7 +184,7 @@ function drawChart(canvas, series, opts) {
     const tv = tStart + tSpan * i / 3;
     const x = padL + iw * i / 3;
     const lab = times ? fmt(tv, 0) + "s" : "#" + Math.round(tv);
-    ctx.fillText(lab, Math.min(w - padR - 22, Math.max(padL - 6, x - 8)), h - 6);
+    ctx.fillText(lab, Math.min(w - padR - 22, Math.max(padL - 6, x - 8)), hh - 6);
   }
   series.forEach((s, si) => {
     ctx.strokeStyle = s.color || PALETTE[si % PALETTE.length];
@@ -176,17 +197,16 @@ function drawChart(canvas, series, opts) {
     });
     ctx.stroke();
   });
-  // 图例
-  let lx = padL;
+  // 图例:按预排版结果逐行绘制,全部序列都可见(不再 slice 截断)
   ctx.font = "10px system-ui";
-  series.slice(0, 8).forEach((s, si) => {
-    const c = s.color || PALETTE[si % PALETTE.length];
-    ctx.fillStyle = c; ctx.fillRect(lx, 4, 8, 3);
-    ctx.fillStyle = TH.axis;
-    const label = s.name.length > 16 ? s.name.slice(-16) : s.name;
-    ctx.fillText(label, lx + 11, 9);
-    lx += 16 + ctx.measureText(label).width;
+  legend.items.forEach((it) => {
+    ctx.fillStyle = it.color; ctx.fillRect(it.x, it.y - 5, 8, 3);
+    ctx.fillStyle = TH.axis; ctx.fillText(it.label, it.x + 11, it.y);
   });
+  if (legend.more) {
+    ctx.fillStyle = TH.tick;
+    ctx.fillText("+" + legend.more, w - padR - ctx.measureText("+" + legend.more).width, legend.lastY);
+  }
   chartState.set(canvas.id, {
     series, n, padL, padT, iw, ih, xs, ys, unit: opts.unit || "",
     times, tStart, tSpan, offset: opts.offset || 0,
@@ -215,7 +235,6 @@ function drawSpark(canvas, values, color) {
   if (canvas.width !== bw) canvas.width = bw;
   if (canvas.height !== bh) canvas.height = bh;
   canvas.style.width = w + "px"; canvas.style.height = h + "px";
-  const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   const vals = values.filter((v) => v != null && Number.isFinite(v));
@@ -353,6 +372,49 @@ function mergeAlerts(list, seq) {
   }
   if (seq != null) alertSeq = Math.max(alertSeq, seq);
 }
+
+// ---------------- 曲线显隐(默认只展示 CPU / 内存,其余按需勾选) ----------------
+const CHART_KEYS = ["cpu", "mem", "cores", "temp", "fps", "psi", "pss", "freq"];
+const CHART_DEFAULT = ["cpu", "mem"];
+const CHART_STORE = "asperf.charts";
+let chartOn = new Set(CHART_DEFAULT);
+
+// reset=true 用于初始化:无存储或存储损坏时强制回到默认,避免沿用内存中的旧选择。
+function loadChartPick(reset) {
+  let next = null;
+  try {
+    const raw = localStorage.getItem(CHART_STORE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const arr = parsed.filter((k) => CHART_KEYS.includes(k));
+        if (arr.length) next = new Set(arr);
+      }
+    }
+  } catch (e) { /* 隐私模式/损坏数据:回落默认 */ }
+  if (next) chartOn = next;
+  else if (reset) chartOn = new Set(CHART_DEFAULT);
+}
+function saveChartPick() {
+  try { localStorage.setItem(CHART_STORE, JSON.stringify([...chartOn])); } catch (e) { /* ignore */ }
+}
+// 同步 checkbox、chip 高亮与 chart-box 的 hidden;返回是否有变化以便触发重绘。
+function applyChartPick() {
+  document.querySelectorAll("#chartPick input[data-chart]").forEach((cb) => {
+    const on = chartOn.has(cb.dataset.chart);
+    cb.checked = on;
+    if (cb.parentElement) cb.parentElement.classList.toggle("on", on);
+  });
+  document.querySelectorAll("#liveCharts .chart-box[data-chart]").forEach((box) => {
+    box.hidden = !chartOn.has(box.dataset.chart);
+  });
+}
+function setChartPick(keys) {
+  chartOn = new Set(keys.filter((k) => CHART_KEYS.includes(k)));
+  if (!chartOn.size) chartOn = new Set(CHART_DEFAULT);   // 至少保留一张,避免空白区
+  applyChartPick(); saveChartPick(); scheduleRender();
+}
+function chartVisible(key) { return chartOn.has(key); }
 
 function windowSeconds() {
   const el = $("chartWin");
@@ -502,37 +564,46 @@ function renderLive() {
   const winTxt = $("winInfo");
   if (winTxt) winTxt.textContent = `显示 ${view.length} 点 / ${winSec > 0 ? "最近 " + winSec + "s" : "全量"} · 累计 ${droppedBase + samples.length} 样本`;
 
-  drawChart($("chCpu"), [
+  // 隐藏的图直接跳过绘制:省掉 canvas 尺寸回写与全部路径计算
+  const DC = (key, id, series, extra) => {
+    if (!chartVisible(key)) return;
+    drawChart($(id), series, Object.assign({}, extra || {}, CO));
+  };
+  DC("cpu", "chCpu", [
     { name: "总占用", values: S((s) => (s.cpu_total || {}).total) },
     { name: "user", values: S((s) => (s.cpu_total || {}).user) },
     { name: "sys", values: S((s) => (s.cpu_total || {}).sys) },
     { name: "iowait", values: S((s) => (s.cpu_total || {}).iowait) },
-  ], Object.assign({ maxHint: 100, unit: "%" }, CO));
-  drawChart($("chMem"), [{ name: "内存占用", values: S((s) => memPct(s.mem)) }], Object.assign({ maxHint: 100, unit: "%" }, CO));
-  const nc = Math.max(0, ...view.map((s) => (s.cpu_cores || []).length));
-  drawChart($("chCores"), Array.from({ length: Math.min(nc, 8) }, (_, i) => ({
-    name: "core" + i, values: S((s) => (s.cpu_cores || [])[i]),
-  })), Object.assign({ maxHint: 100, unit: "%" }, CO));
-  drawChart($("chTemp"), [{ name: "最高温", values: S((s) => (s.thermal || []).length ? Math.max(...s.thermal.map((z) => z.temp)) : null) }], Object.assign({ unit: "°C" }, CO));
-  drawChart($("chFps"), [
+  ], { maxHint: 100, unit: "%" });
+  DC("mem", "chMem", [{ name: "内存占用", values: S((s) => memPct(s.mem)) }], { maxHint: 100, unit: "%" });
+  if (chartVisible("cores")) {
+    const nc = Math.max(0, ...view.map((s) => (s.cpu_cores || []).length));
+    DC("cores", "chCores", Array.from({ length: Math.min(nc, 8) }, (_, i) => ({
+      name: "core" + i, values: S((s) => (s.cpu_cores || [])[i]),
+    })), { maxHint: 100, unit: "%" });
+  }
+  DC("temp", "chTemp", [{ name: "最高温", values: S((s) => (s.thermal || []).length ? Math.max(...s.thermal.map((z) => z.temp)) : null) }], { unit: "°C" });
+  DC("fps", "chFps", [
     { name: "FPS", values: S((s) => (s.gfx || {}).fps_est) },
     { name: "卡顿率%", values: S((s) => (s.gfx || {}).delta_janky_pct), color: "#ff5d5d" },
-  ], Object.assign({}, CO));
-  drawChart($("chPsi"), [
+  ]);
+  DC("psi", "chPsi", [
     { name: "cpu some", values: S((s) => (s.psi || {}).cpu_some_avg10) },
     { name: "memory some", values: S((s) => (s.psi || {}).memory_some_avg10) },
     { name: "io full", values: S((s) => (s.psi || {}).io_full_avg10) },
-  ], Object.assign({}, CO));
-  drawChart($("chPss"), [
+  ]);
+  DC("pss", "chPss", [
     { name: "PSS总", values: S((s) => (s.pkg_mem || {}).total_pss_kb ? s.pkg_mem.total_pss_kb / 1024 : null) },
     { name: "Java堆", values: S((s) => kbMb((s.pkg_mem || {}).java_heap_kb)) },
     { name: "Native堆", values: S((s) => kbMb((s.pkg_mem || {}).native_heap_kb)) },
     { name: "图形", values: S((s) => kbMb((s.pkg_mem || {}).graphics_kb)) },
-  ], Object.assign({ unit: "MB" }, CO));
-  const nf = Math.max(0, ...view.map((s) => (s.cpu_freq_mhz || []).length));
-  drawChart($("chFreq"), Array.from({ length: Math.min(nf, 8) }, (_, i) => ({
-    name: "cpu" + i, values: S((s) => (s.cpu_freq_mhz || [])[i]),
-  })), Object.assign({ unit: "MHz" }, CO));
+  ], { unit: "MB" });
+  if (chartVisible("freq")) {
+    const nf = Math.max(0, ...view.map((s) => (s.cpu_freq_mhz || []).length));
+    DC("freq", "chFreq", Array.from({ length: Math.min(nf, 8) }, (_, i) => ({
+      name: "cpu" + i, values: S((s) => (s.cpu_freq_mhz || [])[i]),
+    })), { unit: "MHz" });
+  }
 
   // ---- 卡片微趋势 + 阈值着色(复用同一批抽稀数据,零额外计算) ----
   const spCpu = S((s) => (s.cpu_total || {}).total);
@@ -658,6 +729,17 @@ $("procTable").querySelector("tbody").addEventListener("click", (e) => {
 $("procFilter").addEventListener("input", debounce(renderProcTable, 150));
 $("procSort").addEventListener("change", renderProcTable);
 $("chartWin").addEventListener("change", scheduleRender);
+// 曲线显隐:事件委托到 chips 容器,勾选即持久化 + 重绘
+$("chartPick").addEventListener("change", (e) => {
+  const cb = e.target.closest("input[data-chart]");
+  if (!cb) return;
+  const k = cb.dataset.chart;
+  if (cb.checked) chartOn.add(k); else chartOn.delete(k);
+  if (!chartOn.size) { chartOn.add(k); toast("至少保留一张曲线", "warn"); }
+  applyChartPick(); saveChartPick(); scheduleRender();
+});
+$("chartAll").addEventListener("click", () => setChartPick(CHART_KEYS));
+$("chartMin").addEventListener("click", () => setChartPick(CHART_DEFAULT));
 window.addEventListener("resize", debounce(scheduleRender, 120));
 // 回到前台立即补一次数据与渲染(后台期间已暂停轮询)
 document.addEventListener("visibilitychange", () => {
@@ -811,7 +893,7 @@ async function showSummary(id) {
   $("csvLink").href = `/api/csv?id=${encodeURIComponent(id)}${q}`;
   renderVerdict(s.verdict);
   $("sumSystem").innerHTML = Object.keys(s.system).map((k) =>
-    `<div class="card"><div class="k">${esc(SYS_LABELS[k] || k)}</div><div class="v">${fmt(s.system[k], 2)}</div></div>`).join("");
+    `<div class="card" title="${esc(SYS_LABELS[k] || k)}"><div class="k">${esc(SYS_LABELS[k] || k)}</div><div class="v">${fmt(s.system[k], 2)}</div></div>`).join("");
   const v = s.verdict || {};
   $("checkTable").querySelector("tbody").innerHTML = (v.checks || []).map((c) => `
     <tr><td>${esc(c.label)}</td><td>${fmt(c.value, 2)}</td>
@@ -889,6 +971,7 @@ $("cmpBtn").addEventListener("click", async () => {
 (async function init() {
   // head 脚本已落定主题,这里只回填按钮字符/title(不写 localStorage)
   applyTheme(document.documentElement.dataset.theme || "dark", false);
+  loadChartPick(true); applyChartPick();   // 恢复上次的曲线选择(默认仅 CPU/内存)
   await loadDevices();
   await initThresholds();
   await loadSessions();

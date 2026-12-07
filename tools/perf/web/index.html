@@ -65,29 +65,44 @@
     <div class="card"><div class="k">样本数 / 时长</div><div class="v" id="cN">0</div><div class="muted" id="cRate" style="margin-top:6px">等待采集</div></div>
   </div>
 
-  <div class="panel row-between">
-    <h4 style="margin:0">实时曲线 · 固定窗口滚动(宽度恒定,不会越跑越长)</h4>
-    <div style="display:flex;gap:10px;align-items:center">
-      <span id="winInfo" class="muted"></span>
-      <select id="chartWin" title="图表显示的时间窗口">
-        <option value="60">最近 60s</option>
-        <option value="120" selected>最近 120s</option>
-        <option value="300">最近 5 分钟</option>
-        <option value="600">最近 10 分钟</option>
-        <option value="0">全量(抽稀)</option>
-      </select>
+  <div class="panel">
+    <div class="row-between">
+      <h4 style="margin:0">实时曲线 · 固定窗口滚动(宽度恒定,不会越跑越长)</h4>
+      <div style="display:flex;gap:10px;align-items:center">
+        <span id="winInfo" class="muted"></span>
+        <select id="chartWin" title="图表显示的时间窗口">
+          <option value="60">最近 60s</option>
+          <option value="120" selected>最近 120s</option>
+          <option value="300">最近 5 分钟</option>
+          <option value="600">最近 10 分钟</option>
+          <option value="0">全量(抽稀)</option>
+        </select>
+      </div>
+    </div>
+    <div class="chart-pick" id="chartPick" style="margin-top:10px">
+      <span class="muted" style="font-size:12px;margin-right:2px">显示曲线</span>
+      <label data-k="cpu"><input type="checkbox" data-chart="cpu" checked>整机 CPU</label>
+      <label data-k="mem"><input type="checkbox" data-chart="mem" checked>内存占用</label>
+      <label data-k="cores"><input type="checkbox" data-chart="cores">每核 CPU</label>
+      <label data-k="temp"><input type="checkbox" data-chart="temp">温度</label>
+      <label data-k="fps"><input type="checkbox" data-chart="fps">FPS / 卡顿</label>
+      <label data-k="psi"><input type="checkbox" data-chart="psi">PSI 压力</label>
+      <label data-k="pss"><input type="checkbox" data-chart="pss">应用 PSS</label>
+      <label data-k="freq"><input type="checkbox" data-chart="freq">CPU 频率</label>
+      <button id="chartAll" class="ghost" style="padding:2px 10px;font-size:12px">全选</button>
+      <button id="chartMin" class="ghost" style="padding:2px 10px;font-size:12px">仅核心</button>
     </div>
   </div>
 
-  <div class="charts">
-    <div class="chart-box"><h4>整机 CPU %</h4><canvas id="chCpu" height="140"></canvas></div>
-    <div class="chart-box"><h4>内存占用 %</h4><canvas id="chMem" height="140"></canvas></div>
-    <div class="chart-box"><h4>每核 CPU %</h4><canvas id="chCores" height="140"></canvas></div>
-    <div class="chart-box"><h4>温度 °C</h4><canvas id="chTemp" height="140"></canvas></div>
-    <div class="chart-box"><h4>FPS / 卡顿率%</h4><canvas id="chFps" height="140"></canvas></div>
-    <div class="chart-box"><h4>PSI 压力 (avg10)</h4><canvas id="chPsi" height="140"></canvas></div>
-    <div class="chart-box"><h4>应用 PSS 细分 MB</h4><canvas id="chPss" height="140"></canvas></div>
-    <div class="chart-box"><h4>CPU 频率 MHz</h4><canvas id="chFreq" height="140"></canvas></div>
+  <div class="charts" id="liveCharts">
+    <div class="chart-box" data-chart="cpu"><h4>整机 CPU %</h4><canvas id="chCpu" height="140"></canvas></div>
+    <div class="chart-box" data-chart="mem"><h4>内存占用 %</h4><canvas id="chMem" height="140"></canvas></div>
+    <div class="chart-box" data-chart="cores" hidden><h4>每核 CPU %</h4><canvas id="chCores" height="140"></canvas></div>
+    <div class="chart-box" data-chart="temp" hidden><h4>温度 °C</h4><canvas id="chTemp" height="140"></canvas></div>
+    <div class="chart-box" data-chart="fps" hidden><h4>FPS / 卡顿率%</h4><canvas id="chFps" height="140"></canvas></div>
+    <div class="chart-box" data-chart="psi" hidden><h4>PSI 压力 (avg10)</h4><canvas id="chPsi" height="140"></canvas></div>
+    <div class="chart-box" data-chart="pss" hidden><h4>应用 PSS 细分 MB</h4><canvas id="chPss" height="140"></canvas></div>
+    <div class="chart-box" data-chart="freq" hidden><h4>CPU 频率 MHz</h4><canvas id="chFreq" height="140"></canvas></div>
   </div>
 
   <div class="panel">
