@@ -193,7 +193,8 @@ tr.sel td { background: var(--sel); }
   background: rgba(251, 191, 36, .07);
 }
 .alert-item.high { border-left-color: var(--red); background: rgba(255, 93, 93, .09); }
-.alert-item .at { color: var(--muted); min-width: 52px; font-family: var(--mono); }
+/* 告警时间显示真实时钟 HH:mm:ss,固定宽度避免文本抖动 */
+.alert-item .at { color: var(--muted); min-width: 62px; flex: 0 0 auto; font-family: var(--mono); }
 
 /* ---------------- 结论 / 校验 ---------------- */
 .verdict-badge {

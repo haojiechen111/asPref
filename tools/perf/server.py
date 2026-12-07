@@ -1458,7 +1458,19 @@ def proc_trend(data, name, limit=600):
     return {"name": name, "points": out}
 
 
+def _fmt_wall(ts):
+    """Unix 秒 → 本地可读时间(导出用);非法值返回空串。"""
+    try:
+        t = float(ts)
+    except (TypeError, ValueError):
+        return ""
+    if t <= 0:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
 CSV_COLUMNS = [
+    ("time", lambda s, n: _fmt_wall(s.get("ts"))),
     ("ts", lambda s, n: s.get("ts")),
     ("elapsed_s", None),
     ("cpu_total_pct", lambda s, n: (s.get("cpu_total") or {}).get("total")),
@@ -1489,7 +1501,7 @@ def render_csv(data, package=""):
     w = _csv.writer(buf)
     t0 = samples[0].get("ts") if samples else 0
     if package:
-        w.writerow(["ts", "elapsed_s", "pid", "cpu_single_core_pct", "cpu_system_pct",
+        w.writerow(["time", "ts", "elapsed_s", "pid", "cpu_single_core_pct", "cpu_system_pct",
                     "rss_mb", "threads", "fd_count", "majflt_per_s",
                     "read_kbps", "write_kbps", "swap_mb"])
         for s in samples:
@@ -1497,7 +1509,7 @@ def render_csv(data, package=""):
             if not hit:
                 continue
             p = hit[0]
-            w.writerow([s.get("ts"), round((s.get("ts") or 0) - t0, 2), p["pid"],
+            w.writerow([_fmt_wall(s.get("ts")), s.get("ts"), round((s.get("ts") or 0) - t0, 2), p["pid"],
                         p.get("cpu"), p.get("cpu_sys"),
                         round(p.get("rss_kb", 0) / 1024.0, 1), p.get("threads"),
                         p.get("fd_count"), p.get("majflt_ps"),
@@ -1843,12 +1855,24 @@ def render_report(summary, data):
             return f"<h3>{title}</h3><p>无数据</p>"
         vmax = max(v for _, v in pts) or 1
         w, h = 860, 160
+        ph = h - 18  # 底部留出时间轴刻度高度
         step = w / max(1, len(vals) - 1)
-        path = " ".join(f"{'M' if i == 0 else 'L'}{x * step:.1f},{h - v / vmax * (h - 20):.1f}" for i, (x, v) in enumerate(pts))
+        path = " ".join(f"{'M' if i == 0 else 'L'}{x * step:.1f},{ph - v / vmax * (ph - 14):.1f}" for i, (x, v) in enumerate(pts))
+        # 横轴用真实本地时钟标注起止与中点,避免只看到裸样本序号
+        ticks = []
+        span = (samples[-1]["ts"] - t_base) if len(samples) > 1 else 0
+        tfmt = "%H:%M" if span > 600 else "%H:%M:%S"
+        for frac in (0.0, 0.5, 1.0):
+            idx = int(round((len(vals) - 1) * frac))
+            ts = samples[idx]["ts"] if 0 <= idx < len(samples) else t_base
+            lab = time.strftime(tfmt, time.localtime(ts)) if ts else ""
+            x = min(w - 30, max(0, idx * step - 24))
+            ticks.append(f'<text x="{x:.1f}" y="{h - 4}" font-size="10" fill="#888">{lab}</text>')
         return (f"<h3>{title} <small>峰值 {max(v for _, v in pts):.1f}{unit} / 均值 "
                 f"{sum(v for _, v in pts) / len(pts):.1f}{unit}</small></h3>"
                 f'<svg viewBox="0 0 {w} {h}" style="width:100%;background:#fafafa;border:1px solid #eee">'
-                f'<path d="{path}" fill="none" stroke="{color}" stroke-width="1.5"/></svg>')
+                f'<path d="{path}" fill="none" stroke="{color}" stroke-width="1.5"/>'
+                + "".join(ticks) + '</svg>')
 
     cpu_series = series(lambda s: s["cpu_total"]["total"] if s.get("cpu_total") else None)
     mem_series = series(lambda s: ((s["mem"]["MemTotal"] - s["mem"]["MemAvailable"]) * 100.0 / s["mem"]["MemTotal"])
@@ -1880,8 +1904,9 @@ def render_report(summary, data):
               '相关阈值检查已自动跳过。</small></p>')
     alerts = (data.get("meta") or {}).get("alerts") or []
     alerts_html = "".join(
-        '<tr><td>+%.0fs</td><td>%s</td><td>%s</td></tr>' % (
-            (a.get("ts") or 0) - t_base, a.get("level", ""), _esc(a.get("msg", "")))
+        '<tr><td>%s <small>(+%.0fs)</small></td><td>%s</td><td>%s</td></tr>' % (
+            _fmt_wall(a.get("ts")), (a.get("ts") or 0) - t_base,
+            a.get("level", ""), _esc(a.get("msg", "")))
         for a in alerts[:200])
 
     rows = "".join(
@@ -1901,6 +1926,7 @@ th{{background:#f5f5f5}}small{{color:#888;font-weight:normal}}h1{{font-size:22px
 <p>会话:{_esc(meta['id'])} | 标签:{_esc(meta.get('label') or '-')} | 设备:{_esc(di.get('model'))} ({_esc(meta['serial'])}) Android {_esc(di.get('android'))}
 | 采样间隔:{meta['interval']}s | 样本数:{summary['sample_count']} | 时长:{summary['duration_s']}s | 目标应用:{meta.get('package') or '未指定'}
 | 深度采集:{'开' if meta.get('deep') else '关'}</p>
+<p>采集时间:{_fmt_wall(meta.get('started_at')) or '-'} → {_fmt_wall(meta.get('stopped_at')) or '进行中'}</p>
 <div style="border-left:6px solid {vcolor};background:#fafafa;padding:12px 16px;margin:16px 0">
 <b style="color:{vcolor};font-size:17px">性能准入结论:{verdict.get('text', '-')}</b>
 <span style="color:#666">(超标 {verdict.get('fail_count', 0)} 项 / 预警 {verdict.get('warn_count', 0)} 项)</span>

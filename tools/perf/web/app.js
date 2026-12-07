@@ -51,6 +51,25 @@ function confirmDialog(text, okText) {
 const debounce = (fn, ms) => { let t = null; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 const fmt = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : Number(v).toFixed(d);
 const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// 时间展示:后端 started_at/stopped_at 是 Unix 秒(浮点),一律转成本地可读时间,不裸露时间戳。
+const pad2 = (n) => String(n).padStart(2, "0");
+function fmtClock(sec, withDate) {
+  const t = Number(sec);
+  if (!Number.isFinite(t) || t <= 0) return "-";
+  const d = new Date(t * 1000);
+  const hms = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  if (!withDate) return hms;
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + hms;
+}
+// 图表 X 轴刻度用的真实时钟:始终带小时(HH:mm:ss),避免只显示分秒时看不出是几点;
+// 窗口超过 10 分钟时省略秒(HH:mm),防止标签过长重叠。
+function fmtAxis(sec, spanSec) {
+  const t = Number(sec);
+  if (!Number.isFinite(t) || t <= 0) return "-";
+  const d = new Date(t * 1000);
+  const hm = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  return (spanSec != null && spanSec > 600) ? hm : hm + ":" + pad2(d.getSeconds());
+}
 
 // ---------------- Tab ----------------
 const TAB_ORDER = ["collect", "history", "compare"];
@@ -171,6 +190,7 @@ function drawChart(canvas, series, opts) {
   }
   // X 轴按「时间窗口」等分,而不是按点数铺开:窗口固定,曲线向左滚动
   const times = opts.times || null;
+  const wall0 = Number.isFinite(opts.wall0) ? opts.wall0 : null;   // 相对时间 0 对应的 Unix 秒
   const tEnd = opts.winEnd != null ? opts.winEnd
     : (times && times.length ? times[times.length - 1] : (n - 1));
   const tStart = opts.t0 != null ? opts.t0 : (times && times.length ? times[0] : 0);
@@ -184,8 +204,12 @@ function drawChart(canvas, series, opts) {
   for (let i = 0; i <= 3; i++) {
     const tv = tStart + tSpan * i / 3;
     const x = padL + iw * i / 3;
-    const lab = times ? fmt(tv, 0) + "s" : "#" + Math.round(tv);
-    ctx.fillText(lab, Math.min(w - padR - 22, Math.max(padL - 6, x - 8)), hh - 6);
+    // X 轴一律显示真实时钟(HH:mm:ss / mm:ss),不再显示相对秒数或时间戳
+    const lab = times
+      ? (wall0 != null ? fmtAxis(wall0 + tv, tSpan) : fmt(tv, 0) + "s")
+      : "#" + Math.round(tv);
+    const lw = ctx.measureText(lab).width;
+    ctx.fillText(lab, Math.min(w - padR - lw, Math.max(padL - 6, x - lw / 2)), hh - 6);
   }
   series.forEach((s, si) => {
     ctx.strokeStyle = s.color || PALETTE[si % PALETTE.length];
@@ -210,7 +234,7 @@ function drawChart(canvas, series, opts) {
   }
   chartState.set(canvas.id, {
     series, n, padL, padT, iw, ih, xs, ys, unit: opts.unit || "",
-    times, tStart, tSpan, offset: opts.offset || 0,
+    times, tStart, tSpan, offset: opts.offset || 0, wall0,
   });
 }
 
@@ -306,7 +330,12 @@ document.querySelectorAll("canvas:not(.spark)").forEach((cv) => {
       const c = s.color || PALETTE[si % PALETTE.length];
       return `<div><span style="color:${c}">■</span> ${esc(s.name)}: <b>${fmt(v, 2)}</b>${esc(st.unit)}</div>`;
     }).join("");
-    const head = st.times ? `+${fmt(st.times[idx], 1)}s · #${st.offset + idx}` : `#${st.offset + idx}`;
+    // tooltip 头部给真实时间(带日期),相对秒数作为辅助信息保留
+    const head = st.times
+      ? (st.wall0 != null
+        ? `${esc(fmtClock(st.wall0 + st.times[idx], true))} <span class="muted">(+${fmt(st.times[idx], 1)}s · #${st.offset + idx})</span>`
+        : `+${fmt(st.times[idx], 1)}s · #${st.offset + idx}`)
+      : `#${st.offset + idx}`;
     tip.innerHTML = `<div class="muted">${head}</div>${rows}`;
     tip.style.display = "block";
     tip.style.left = Math.min(window.innerWidth - 220, e.clientX + 14) + "px";
@@ -562,7 +591,7 @@ function renderLive() {
   // 固定时间轴:窗口未满时右侧留白,曲线从右往左生长,不会随时间被拉长
   const axisEnd = winSec > 0 ? Math.max(winSec, elapsed) : Math.max(elapsed, 1e-6);
   const axisStart = winSec > 0 ? axisEnd - winSec : 0;
-  const CO = { times, t0: axisStart, offset, winEnd: axisEnd };
+  const CO = { times, t0: axisStart, offset, winEnd: axisEnd, wall0: t0 };
   const S = (fn) => view.map(fn);
   const winTxt = $("winInfo");
   if (winTxt) winTxt.textContent = `显示 ${view.length} 点 / ${winSec > 0 ? "最近 " + winSec + "s" : "全量"} · 累计 ${droppedBase + samples.length} 样本`;
@@ -669,7 +698,7 @@ function renderAlerts(alerts) {
   const t0 = sessionT0 != null ? sessionT0 : (samples.length ? samples[0].ts : 0);
   $("alertList").innerHTML = show.map((a) =>
     `<div class="alert-item ${a.level === "high" ? "high" : "mid"}">
-      <span class="at">+${fmt(a.ts - t0, 0)}s</span><span>${esc(a.msg)}</span></div>`).join("");
+      <span class="at" title="${esc(fmtClock(a.ts, true))} (+${fmt(a.ts - t0, 0)}s)">${esc(fmtClock(a.ts))}</span><span>${esc(a.msg)}</span></div>`).join("");
 }
 $("alertClear").addEventListener("click", () => {
   $("alertList").innerHTML = '<div class="muted">已清空显示(数据仍保留)</div>';
@@ -786,7 +815,7 @@ async function refreshDrill() {
   const base = sessionT0 != null ? sessionT0 : (samples.length ? samples[0].ts : (pts[0] || {}).ts || 0);
   const times = pts.map((p) => (p.ts != null ? p.ts - base : null)).every((v) => v != null)
     ? pts.map((p) => p.ts - base) : null;
-  const CO = times ? { times, t0: times[0] } : {};
+  const CO = times ? { times, t0: times[0], wall0: base } : {};
   const V = (k) => pts.map((p) => p[k]);
   drawChart($("dCpu"), [{ name: "CPU%(单核)", values: V("cpu") }], Object.assign({ unit: "%" }, CO));
   drawChart($("dRss"), [{ name: "RSS MB", values: V("rss_mb") }], Object.assign({ unit: "MB" }, CO));
@@ -859,7 +888,7 @@ async function loadSessions() {
       <td>${esc(s.id)}</td><td>${esc(s.label || "-")}</td><td>${esc(s.serial)}</td>
       <td>${esc(s.package || "-")}</td><td>${fmt(s.interval, 1)}s</td><td>${s.sample_count}</td>
       <td><span class="badge ${esc(s.status)}">${esc(s.status)}</span></td>
-      <td>${esc(s.started_at || "")}</td>
+      <td title="${esc(fmtClock(s.started_at, true))}">${esc(fmtClock(s.started_at, true))}</td>
       <td><button class="linkbtn" data-act="sum" data-id="${esc(s.id)}">分析</button>
           <button class="linkbtn danger" data-act="del" data-id="${esc(s.id)}">删除</button></td>
     </tr>`).join("") || '<tr><td colspan="9" class="muted empty">暂无会话,先在「实时采集」开始一次测试</td></tr>';
@@ -899,7 +928,11 @@ async function showSummary(id) {
   $("sumTitle").textContent = "分析中…";
   const s = await api(`/api/summary?id=${encodeURIComponent(id)}${q}`);
   if (s.error) { $("sumTitle").textContent = "分析失败"; toast("分析失败:" + s.error, "error"); return; }
-  $("sumTitle").textContent = `${s.meta.label || s.meta.id} · ${s.sample_count}样本 / ${fmt(s.duration_s, 1)}s · ${s.ncpu || "?"}核`;
+  const m0 = s.meta || {};
+  const tBegin = fmtClock(m0.started_at, true);
+  const tOver = m0.stopped_at ? fmtClock(m0.stopped_at) : "进行中";
+  $("sumTitle").textContent = `${m0.label || m0.id} · ${tBegin} → ${tOver} · ${s.sample_count}样本 / ${fmt(s.duration_s, 1)}s · ${s.ncpu || "?"}核`;
+  $("sumTitle").title = `开始 ${tBegin} / 结束 ${m0.stopped_at ? fmtClock(m0.stopped_at, true) : "进行中"}`;
   $("exportLink").href = `/api/export?id=${encodeURIComponent(id)}${q}`;
   $("csvLink").href = `/api/csv?id=${encodeURIComponent(id)}${q}`;
   renderVerdict(s.verdict);
@@ -943,7 +976,9 @@ $("rangeApply").addEventListener("click", () => { if (curSumId) showSummary(curS
 
 // ---------------- 对比 ----------------
 function fillCompareSelects() {
-  const opts = allSessions.map((s) => `<option value="${esc(s.id)}">${esc(s.label || s.id)}</option>`).join("");
+  // 下拉项带上真实开始时间,便于区分同名/同标签的多次采集
+  const opts = allSessions.map((s) =>
+    `<option value="${esc(s.id)}">${esc(s.label || s.id)} · ${esc(fmtClock(s.started_at, true))}</option>`).join("");
   ["cmpA", "cmpB"].forEach((id) => {
     const cur = $(id).value;
     $(id).innerHTML = opts || '<option value="">无会话</option>';
