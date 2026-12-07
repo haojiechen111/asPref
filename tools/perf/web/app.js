@@ -706,8 +706,11 @@ $("alertClear").addEventListener("click", () => {
 
 // ---------------- 进程排行 + 下钻 ----------------
 const PROC_SORT_KEY = { cpu: "cpu_norm", rss: "rss_kb", threads: "threads", fd_count: "fd_count", read_kbps: "read_kbps", write_kbps: "write_kbps" };
-let drillName = null;
+// 多选对比:drillSet 保存已勾选的进程名(有序,决定配色与图例顺序),上限 8 个。
+const DRILL_MAX = 8;
+const drillSet = new Set();
 const PROC_COLS = [
+  () => "",                       // 第 0 列是复选框,由 innerHTML 单独维护
   (p) => String(p.pid),
   (p) => p.name || "",
   (p) => fmt(p.cpu_norm != null ? p.cpu_norm : p.cpu),
@@ -733,7 +736,7 @@ function renderProcTable() {
   const tb = $("procTable").querySelector("tbody");
   if (!rows.length) {
     if (tb.dataset.empty !== "1") {
-      tb.innerHTML = '<tr><td colspan="11" class="muted empty">无匹配进程</td></tr>';
+      tb.innerHTML = '<tr><td colspan="12" class="muted empty">无匹配进程</td></tr>';
       tb.dataset.empty = "1";
     }
     return;
@@ -746,25 +749,32 @@ function renderProcTable() {
       tr = document.createElement("tr");
       tr.className = "clickable";
       for (let c = 0; c < PROC_COLS.length; c++) tr.appendChild(document.createElement("td"));
+      tr.children[0].className = "pickcol";
+      tr.children[0].innerHTML = '<input type="checkbox" data-pick="1">';
       tb.appendChild(tr);
     }
     if (tr.dataset.name !== p.name) {
       tr.dataset.name = p.name;
-      tr.children[1].title = p.args || "";
+      tr.children[2].title = p.args || "";
     }
-    const sel = drillName === p.name ? "clickable sel" : "clickable";
+    const on = drillSet.has(p.name);
+    const sel = on ? "clickable sel" : "clickable";
     if (tr.className !== sel) tr.className = sel;
-    for (let c = 0; c < PROC_COLS.length; c++) {
+    const cb = tr.children[0].firstChild;
+    if (cb && cb.checked !== on) cb.checked = on;
+    for (let c = 1; c < PROC_COLS.length; c++) {
       const txt = PROC_COLS[c](p);
       const td = tr.children[c];
       if (td.textContent !== txt) td.textContent = txt;
     }
   });
 }
-// 事件委托:整表只绑一次,行增删无需重新绑定
+// 事件委托:整表只绑一次,行增删无需重新绑定。点复选框与点整行等价(切换选中)。
 $("procTable").querySelector("tbody").addEventListener("click", (e) => {
   const tr = e.target.closest("tr.clickable");
-  if (tr && tr.dataset.name) openDrill(tr.dataset.name);
+  if (!tr || !tr.dataset.name) return;
+  if (e.target.tagName === "INPUT") e.preventDefault();   // 勾选态由 toggleDrill 统一维护
+  toggleDrill(tr.dataset.name);
 });
 $("procFilter").addEventListener("input", debounce(renderProcTable, 150));
 $("procSort").addEventListener("change", renderProcTable);
@@ -787,53 +797,117 @@ document.addEventListener("visibilitychange", () => {
   if (pollTimer) poll(); else scheduleRender();
 });
 
-async function openDrill(name) {
-  drillName = name; drillSig = "";
+// ---------------- 多进程曲线对比(实时 / 历史共用) ----------------
+// 各进程的采样时刻可能不同(进程中途启动/退出),因此先把所有点的时间戳取并集作为
+// 统一 X 轴,再把每个进程的值按时间对齐填进去,缺失处留 null 由 drawChart 断线处理。
+const TREND_MAX_PTS = 240;
+function procLabel(n) { return n && n.length > 26 ? "…" + n.slice(-25) : (n || ""); }
+
+function buildTrendSeries(trends, key) {
+  const set = new Set();
+  trends.forEach((t) => (t.points || []).forEach((p) => { if (p.ts != null) set.add(p.ts); }));
+  let times = Array.from(set).sort((a, b) => a - b);
+  if (!times.length) return null;
+  if (times.length > TREND_MAX_PTS) {
+    const step = times.length / TREND_MAX_PTS, thin = [];
+    for (let i = 0; i < TREND_MAX_PTS; i++) thin.push(times[Math.floor(i * step)]);
+    if (thin[thin.length - 1] !== times[times.length - 1]) thin.push(times[times.length - 1]);
+    times = thin;
+  }
+  const idx = new Map(times.map((t, i) => [t, i]));
+  const series = trends.map((t, ti) => {
+    const vals = new Array(times.length).fill(null);
+    (t.points || []).forEach((p) => {
+      const i = idx.get(p.ts);
+      if (i != null && p[key] != null) vals[i] = p[key];
+    });
+    return { name: procLabel(t.name), values: vals, color: PALETTE[ti % PALETTE.length] };
+  });
+  return { times, series };
+}
+
+// 把若干进程趋势画到一组画布上;specs = [{canvasId, key, unit}]
+function paintTrends(trends, specs, base) {
+  const b = Number.isFinite(base) ? base : 0;
+  specs.forEach((sp) => {
+    const cv = $(sp.canvasId);
+    if (!cv) return;
+    const built = buildTrendSeries(trends, sp.key);
+    if (!built) { drawChart(cv, [], {}); return; }
+    const rel = built.times.map((t) => t - b);
+    drawChart(cv, built.series, {
+      unit: sp.unit || "", times: rel, t0: rel[0], winEnd: rel[rel.length - 1], wall0: b,
+    });
+  });
+}
+
+// 已选进程 chips:显示配色圆点 + 名称,点击即移除,便于在表格外快速取消
+function renderPickChips(boxId, names, onRemove) {
+  const box = $(boxId);
+  if (!box) return;
+  box.innerHTML = names.map((n, i) =>
+    `<label class="on" data-name="${esc(n)}" title="${esc(n)}">` +
+    `<span class="dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${esc(procLabel(n))}</label>`).join("");
+  box.onclick = (e) => {
+    const lb = e.target.closest("label[data-name]");
+    if (lb) onRemove(lb.dataset.name);
+  };
+}
+
+async function toggleDrill(name) {
+  if (drillSet.has(name)) {
+    drillSet.delete(name);
+    if (!drillSet.size) { closeDrill(); return; }
+  } else {
+    if (drillSet.size >= DRILL_MAX) { toast(`最多同时对比 ${DRILL_MAX} 个进程`, "warn"); renderProcTable(); return; }
+    drillSet.add(name);
+  }
+  drillSig = "";
   $("drillPanel").style.display = "block";
-  $("drillTitle").textContent = "进程趋势:" + name;
+  syncDrillHead();
   renderProcTable();
   await refreshDrill();
 }
+function syncDrillHead() {
+  const names = [...drillSet];
+  $("drillTitle").textContent = names.length > 1 ? `进程趋势对比(${names.length})` : "进程趋势:" + (names[0] || "");
+  $("drillCount").textContent = `${names.length}/${DRILL_MAX}`;
+  renderPickChips("drillPick", names, toggleDrill);
+}
+function closeDrill() {
+  $("drillPanel").style.display = "none";
+  drillSet.clear(); drillSig = "";
+  renderProcTable();
+}
 let drillBusy = false, drillSig = "";
 async function refreshDrill() {
-  if (!drillName || !sid || drillBusy || document.hidden) return;
-  // 样本数未变化则跳过重绘(服务端 trend 已带缓存,这里再省一次序列化与绘制)
-  const sig = drillName + "|" + (droppedBase + samples.length);
+  if (!drillSet.size || !sid || drillBusy || document.hidden) return;
+  const names = [...drillSet];
+  // 选择集合与样本数都未变化则跳过重绘(服务端 trend 已带缓存)
+  const sig = names.join(",") + "|" + (droppedBase + samples.length);
   if (sig === drillSig) return;
   drillBusy = true;
   try {
-  const r = await api(`/api/trend?id=${encodeURIComponent(sid)}&name=${encodeURIComponent(drillName)}`);
-  if (r.error) return;
-  drillSig = sig;
-  let pts = r.points || [];
-  if (pts.length > 240) {
-    const step = Math.ceil(pts.length / 240), thin = [];
-    for (let i = 0; i < pts.length; i += step) thin.push(pts[i]);
-    if (thin[thin.length - 1] !== pts[pts.length - 1]) thin.push(pts[pts.length - 1]);
-    pts = thin;
-  }
-  const base = sessionT0 != null ? sessionT0 : (samples.length ? samples[0].ts : (pts[0] || {}).ts || 0);
-  const times = pts.map((p) => (p.ts != null ? p.ts - base : null)).every((v) => v != null)
-    ? pts.map((p) => p.ts - base) : null;
-  const CO = times ? { times, t0: times[0], wall0: base } : {};
-  const V = (k) => pts.map((p) => p[k]);
-  drawChart($("dCpu"), [{ name: "CPU%(单核)", values: V("cpu") }], Object.assign({ unit: "%" }, CO));
-  drawChart($("dRss"), [{ name: "RSS MB", values: V("rss_mb") }], Object.assign({ unit: "MB" }, CO));
-  drawChart($("dThr"), [
-    { name: "线程数", values: V("threads") },
-    { name: "FD数", values: V("fd_count") },
-  ], Object.assign({}, CO));
-  drawChart($("dIo"), [
-    { name: "读 KB/s", values: V("read_kbps") },
-    { name: "写 KB/s", values: V("write_kbps") },
-    { name: "主缺页/s", values: V("majflt_ps"), color: "#ff5d5d" },
-  ], Object.assign({}, CO));
+    const r = await api(`/api/trend?id=${encodeURIComponent(sid)}&name=${encodeURIComponent(names.join(","))}`);
+    if (r.error) return;
+    drillSig = sig;
+    const trends = (r.trends || (r.points ? [{ name: r.name, points: r.points }] : []))
+      .filter((t) => (t.points || []).length);
+    const base = sessionT0 != null ? sessionT0
+      : (samples.length ? samples[0].ts : ((trends[0] || {}).points || [{}])[0].ts || 0);
+    paintTrends(trends, [
+      { canvasId: "dCpu", key: "cpu", unit: "%" },
+      { canvasId: "dRss", key: "rss_mb", unit: "MB" },
+      { canvasId: "dThr", key: "threads" },
+      { canvasId: "dFd", key: "fd_count" },
+      { canvasId: "dRead", key: "read_kbps", unit: "KB/s" },
+      { canvasId: "dWrite", key: "write_kbps", unit: "KB/s" },
+    ], base);
   } finally { drillBusy = false; }
 }
-$("drillClose").addEventListener("click", () => {
-  $("drillPanel").style.display = "none"; drillName = null; drillSig = ""; renderProcTable();
-});
-setInterval(() => { if (pollTimer && drillName && !document.hidden) refreshDrill(); }, 3000);
+$("drillClear").addEventListener("click", closeDrill);
+$("drillClose").addEventListener("click", closeDrill);
+setInterval(() => { if (pollTimer && drillSet.size && !document.hidden) refreshDrill(); }, 3000);
 
 // ---------------- 全局快捷键 ----------------
 // S 开始/停止 · 1/2/3 切页签 · T 主题 · / 聚焦进程过滤 · Esc 关闭下钻。
@@ -846,7 +920,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     // 弹窗自带 Esc 处理(见 confirmDialog),此处只负责下钻面板
     if (document.querySelector(".modal-mask")) return;
-    if ($("drillPanel").style.display !== "none") { $("drillClose").click(); e.preventDefault(); }
+    if ($("histDrillPanel").style.display !== "none") { $("histDrillClose").click(); e.preventDefault(); }
+    else if ($("drillPanel").style.display !== "none") { $("drillClose").click(); e.preventDefault(); }
     else if (typing) t.blur();
     return;
   }
@@ -944,15 +1019,133 @@ async function showSummary(id) {
         <td>${esc(c.op)} ${fmt(c.limit, 2)}</td>
         <td class="res-${c.result}">${{ pass: "通过", warn: "预警", fail: "超标" }[c.result] || c.result}</td></tr>`).join("")
     || '<tr><td colspan="4" class="muted">无检查项</td></tr>';
-  $("sumProcTable").querySelector("tbody").innerHTML = (s.processes || []).map((p) => `
-    <tr><td title="${esc(p.name)}">${esc(p.name)}</td>
-      <td>${fmt(p.cpu_avg)}</td><td>${fmt(p.cpu_peak)}</td><td>${fmt(p.cpu_sys_avg)}</td>
-      <td>${fmt(p.rss_avg_mb)}</td><td>${fmt(p.rss_peak_mb)}</td><td>${fmt(p.rss_growth_mb)}</td>
-      <td>${p.threads_peak == null ? "-" : p.threads_peak}</td><td>${p.fd_peak == null ? "-" : p.fd_peak}</td>
-      <td>${fmt(p.read_kbps_avg)}</td><td>${fmt(p.write_kbps_avg)}</td>
-      <td>${p.restart_hint ? '<span class="down">是</span>' : "否"}</td></tr>`).join("")
-    || '<tr><td colspan="12" class="muted">无进程数据</td></tr>';
+  sumProcs = s.processes || [];
+  histSet.clear(); histSig = "";
+  $("histDrillPanel").style.display = "none";
+  renderSumProcTable();
 }
+
+// ---------------- 历史进程表:搜索 + 排序 + 多选曲线 ----------------
+let sumProcs = [];
+const histSet = new Set();
+let histBusy = false, histSig = "";
+const SUM_PROC_COLS = [
+  () => "",                       // 复选框列
+  (p) => p.name || "",
+  (p) => fmt(p.cpu_avg),
+  (p) => fmt(p.cpu_peak),
+  (p) => fmt(p.cpu_sys_avg),
+  (p) => fmt(p.rss_avg_mb),
+  (p) => fmt(p.rss_peak_mb),
+  (p) => fmt(p.rss_growth_mb),
+  (p) => (p.threads_peak == null ? "-" : String(p.threads_peak)),
+  (p) => (p.fd_peak == null ? "-" : String(p.fd_peak)),
+  (p) => fmt(p.read_kbps_avg),
+  (p) => fmt(p.write_kbps_avg),
+  (p) => (p.restart_hint ? "是" : "否"),
+];
+function renderSumProcTable() {
+  const kw = $("sumProcFilter").value.trim().toLowerCase();
+  const key = $("sumProcSort").value || "cpu_avg";
+  let rows = sumProcs.slice();
+  if (kw) rows = rows.filter((p) => (p.name || "").toLowerCase().includes(kw));
+  rows.sort((a, b) => (b[key] || 0) - (a[key] || 0));
+  $("sumProcCount").textContent = ` ${rows.length}/${sumProcs.length}`;
+  const tb = $("sumProcTable").querySelector("tbody");
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td colspan="13" class="muted empty">${sumProcs.length ? "无匹配进程" : "无进程数据"}</td></tr>`;
+    return;
+  }
+  // 行级 diff:与实时表一致,避免大列表反复重建 DOM
+  if (tb.dataset.empty === "1") { tb.innerHTML = ""; tb.dataset.empty = "0"; }
+  while (tb.children.length > rows.length) tb.lastChild.remove();
+  rows.forEach((p, ri) => {
+    let tr = tb.children[ri];
+    if (!tr || !tr.classList.contains("clickable")) {
+      tr = document.createElement("tr");
+      for (let c = 0; c < SUM_PROC_COLS.length; c++) tr.appendChild(document.createElement("td"));
+      tr.children[0].className = "pickcol";
+      tr.children[0].innerHTML = '<input type="checkbox" data-pick="1">';
+      if (tb.children[ri]) tb.replaceChild(tr, tb.children[ri]); else tb.appendChild(tr);
+    }
+    tr.dataset.name = p.name;
+    const on = histSet.has(p.name);
+    const cls = on ? "clickable sel" : "clickable";
+    if (tr.className !== cls) tr.className = cls;
+    const cb = tr.children[0].firstChild;
+    if (cb && cb.checked !== on) cb.checked = on;
+    for (let c = 1; c < SUM_PROC_COLS.length; c++) {
+      const txt = SUM_PROC_COLS[c](p);
+      const td = tr.children[c];
+      if (td.textContent !== txt) td.textContent = txt;
+    }
+    tr.children[1].title = p.name || "";
+    tr.children[12].className = p.restart_hint ? "down" : "";
+  });
+  tb.dataset.empty = "0";
+}
+$("sumProcTable").querySelector("tbody").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr.clickable");
+  if (!tr || !tr.dataset.name) return;
+  if (e.target.tagName === "INPUT") e.preventDefault();
+  toggleHistDrill(tr.dataset.name);
+});
+$("sumProcFilter").addEventListener("input", debounce(renderSumProcTable, 150));
+$("sumProcSort").addEventListener("change", renderSumProcTable);
+
+async function toggleHistDrill(name) {
+  if (histSet.has(name)) {
+    histSet.delete(name);
+    if (!histSet.size) { closeHistDrill(); return; }
+  } else {
+    if (histSet.size >= DRILL_MAX) { toast(`最多同时对比 ${DRILL_MAX} 个进程`, "warn"); renderSumProcTable(); return; }
+    histSet.add(name);
+  }
+  histSig = "";
+  $("histDrillPanel").style.display = "block";
+  syncHistHead();
+  renderSumProcTable();
+  await refreshHistDrill();
+}
+function syncHistHead() {
+  const names = [...histSet];
+  $("histDrillTitle").textContent = names.length > 1 ? `进程趋势对比(${names.length})` : "进程趋势:" + (names[0] || "");
+  $("histDrillCount").textContent = `${names.length}/${DRILL_MAX}`;
+  renderPickChips("histDrillPick", names, toggleHistDrill);
+}
+function closeHistDrill() {
+  $("histDrillPanel").style.display = "none";
+  histSet.clear(); histSig = "";
+  renderSumProcTable();
+}
+async function refreshHistDrill() {
+  if (!histSet.size || !curSumId || histBusy) return;
+  const names = [...histSet];
+  const q = rangeParams();
+  const sig = curSumId + "|" + names.join(",") + "|" + q;
+  if (sig === histSig) return;
+  histBusy = true;
+  try {
+    const r = await api(`/api/trend?id=${encodeURIComponent(curSumId)}&name=${encodeURIComponent(names.join(","))}${q}`);
+    if (r.error) { toast("趋势获取失败:" + r.error, "error"); return; }
+    histSig = sig;
+    const trends = (r.trends || (r.points ? [{ name: r.name, points: r.points }] : []))
+      .filter((t) => (t.points || []).length);
+    if (!trends.length) { toast("所选进程在该区间内无采样点", "warn"); return; }
+    const first = trends.map((t) => t.points[0].ts).filter((v) => v != null);
+    const base = first.length ? Math.min(...first) : 0;
+    paintTrends(trends, [
+      { canvasId: "hCpu", key: "cpu", unit: "%" },
+      { canvasId: "hRss", key: "rss_mb", unit: "MB" },
+      { canvasId: "hThr", key: "threads" },
+      { canvasId: "hFd", key: "fd_count" },
+      { canvasId: "hRead", key: "read_kbps", unit: "KB/s" },
+      { canvasId: "hWrite", key: "write_kbps", unit: "KB/s" },
+    ], base);
+  } finally { histBusy = false; }
+}
+$("histDrillClear").addEventListener("click", closeHistDrill);
+$("histDrillClose").addEventListener("click", closeHistDrill);
 
 function verdictBadge(v, tag) {
   if (!v) return "";

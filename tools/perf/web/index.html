@@ -128,22 +128,29 @@
     </div>
     <div class="table-wrap">
     <table id="procTable">
-      <thead><tr><th>PID</th><th>进程</th><th>CPU%(单核)</th><th>整机CPU%</th><th>RSS(MB)</th>
+      <thead><tr><th class="pickcol" title="勾选多个进程可叠加对比曲线">选</th><th>PID</th><th>进程</th><th>CPU%(单核)</th><th>整机CPU%</th><th>RSS(MB)</th>
         <th>线程</th><th>FD</th><th>主缺页/s</th><th>读KB/s</th><th>写KB/s</th><th>状态</th></tr></thead>
       <tbody></tbody>
     </table>
     </div>
-    <div class="muted" style="margin-top:6px">点击任意行可查看该进程的历史趋势下钻。</div>
+    <div class="muted" style="margin-top:6px">点击行(或勾选左侧复选框)即可加入对比,最多同时对比 8 个进程;再次点击取消。</div>
   </div>
 
   <div class="panel" id="drillPanel" style="display:none">
     <div class="row-between"><h4 id="drillTitle">进程趋势</h4>
-      <button id="drillClose" class="ghost">关闭</button></div>
+      <div class="controls" style="gap:8px">
+        <span id="drillCount" class="muted"></span>
+        <button id="drillClear" class="ghost">清空选择</button>
+        <button id="drillClose" class="ghost">关闭</button>
+      </div></div>
+    <div id="drillPick" class="chart-pick proc-pick"></div>
     <div class="charts">
       <div class="chart-box"><h4>CPU %(单核口径)</h4><canvas id="dCpu" height="130"></canvas></div>
       <div class="chart-box"><h4>RSS MB</h4><canvas id="dRss" height="130"></canvas></div>
-      <div class="chart-box"><h4>线程 / FD</h4><canvas id="dThr" height="130"></canvas></div>
-      <div class="chart-box"><h4>IO KB/s</h4><canvas id="dIo" height="130"></canvas></div>
+      <div class="chart-box"><h4>线程数</h4><canvas id="dThr" height="130"></canvas></div>
+      <div class="chart-box"><h4>FD 数</h4><canvas id="dFd" height="130"></canvas></div>
+      <div class="chart-box"><h4>读 KB/s</h4><canvas id="dRead" height="130"></canvas></div>
+      <div class="chart-box"><h4>写 KB/s</h4><canvas id="dWrite" height="130"></canvas></div>
     </div>
   </div>
 </section>
@@ -177,13 +184,48 @@
       <thead><tr><th>检查项</th><th>实测</th><th>阈值</th><th>结果</th></tr></thead>
       <tbody></tbody>
     </table>
-    <h4 style="margin-top:14px">进程资源排行(按 CPU 均值)</h4>
+    <div class="row-between" style="margin-top:14px">
+      <h4>进程资源排行<span id="sumProcCount" class="muted"></span></h4>
+      <div class="controls" style="gap:8px">
+        <input id="sumProcFilter" type="text" placeholder="搜索进程名…">
+        <select id="sumProcSort">
+          <option value="cpu_avg">按 CPU 均值</option>
+          <option value="cpu_peak">按 CPU 峰值</option>
+          <option value="rss_avg_mb">按 RSS 均值</option>
+          <option value="rss_peak_mb">按 RSS 峰值</option>
+          <option value="rss_growth_mb">按 RSS 增长</option>
+          <option value="threads_peak">按线程峰值</option>
+          <option value="fd_peak">按 FD 峰值</option>
+          <option value="read_kbps_avg">按读 IO</option>
+          <option value="write_kbps_avg">按写 IO</option>
+        </select>
+      </div>
+    </div>
     <div class="table-wrap">
     <table id="sumProcTable">
-      <thead><tr><th>进程</th><th>CPU均值%</th><th>CPU峰值%</th><th>整机CPU%</th><th>RSS均值MB</th>
+      <thead><tr><th class="pickcol" title="勾选多个进程可叠加对比曲线">选</th><th>进程</th><th>CPU均值%</th><th>CPU峰值%</th><th>整机CPU%</th><th>RSS均值MB</th>
         <th>RSS峰值MB</th><th>RSS增长MB</th><th>线程峰值</th><th>FD峰值</th><th>读KB/s</th><th>写KB/s</th><th>疑似重启</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
+    <div class="muted" style="margin-top:6px">点击行(或勾选复选框)加入对比,最多 8 个;曲线基于本次会话归档样本绘制。</div>
+  </div>
+
+  <div class="panel" id="histDrillPanel" style="display:none">
+    <div class="row-between"><h4 id="histDrillTitle">进程趋势对比</h4>
+      <div class="controls" style="gap:8px">
+        <span id="histDrillCount" class="muted"></span>
+        <button id="histDrillClear" class="ghost">清空选择</button>
+        <button id="histDrillClose" class="ghost">关闭</button>
+      </div></div>
+    <div id="histDrillPick" class="chart-pick proc-pick"></div>
+    <div class="charts">
+      <div class="chart-box"><h4>CPU %(单核口径)</h4><canvas id="hCpu" height="130"></canvas></div>
+      <div class="chart-box"><h4>RSS MB</h4><canvas id="hRss" height="130"></canvas></div>
+      <div class="chart-box"><h4>线程数</h4><canvas id="hThr" height="130"></canvas></div>
+      <div class="chart-box"><h4>FD 数</h4><canvas id="hFd" height="130"></canvas></div>
+      <div class="chart-box"><h4>读 KB/s</h4><canvas id="hRead" height="130"></canvas></div>
+      <div class="chart-box"><h4>写 KB/s</h4><canvas id="hWrite" height="130"></canvas></div>
     </div>
   </div>
 </section>
@@ -219,5 +261,6 @@
   <span>快捷键 <kbd>S</kbd> 开始/停止 · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换页签 · <kbd>T</kbd> 主题 · <kbd>/</kbd> 过滤进程 · <kbd>Esc</kbd> 关闭下钻</span>
 </footer>
 <script src="/static/app.js"></script>
+
 </body>
 </html>

@@ -1684,15 +1684,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(res)
         if p == "/api/trend":
             sid = q.get("id", [""])[0]
-            name = q.get("name", [""])[0]
-            if not name:
+            # 支持多进程对比:name 可用逗号分隔(最多 8 个),返回 trends 列表;
+            # 单进程时仍保留原有 name/points 字段,老前端与导出逻辑不受影响。
+            raw = q.get("name", [""])[0]
+            names = []
+            for nm in raw.split(","):
+                nm = nm.strip()
+                if nm and nm not in names:
+                    names.append(nm)
+            names = names[:8]
+            if not names:
                 return self._json({"error": "缺少进程名 name"}, 400)
             st, en = _num(q.get("start")), _num(q.get("end"))
-            key = self._cache_key("trend", sid, self._data_version(sid), name, st, en)
+            key = self._cache_key("trend", sid, self._data_version(sid), ",".join(names), st, en)
 
             def calc():
                 data = self._get_data(sid)
-                return proc_trend(slice_samples(data, st, en), name) if data else None
+                if not data:
+                    return None
+                sub = slice_samples(data, st, en)
+                trends = [proc_trend(sub, nm) for nm in names]
+                out = {"trends": trends}
+                if len(trends) == 1:
+                    out.update(trends[0])
+                return out
 
             res = self._cached_result(key, calc)
             if res is None:

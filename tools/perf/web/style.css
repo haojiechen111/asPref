@@ -174,6 +174,13 @@ tbody tr:nth-child(even) td { background: rgba(127, 145, 180, .035); }
 tr:hover td { background: var(--hover); }
 tr.clickable { cursor: pointer; }
 tr.sel td { background: var(--sel); }
+/* 多选列:窄固定宽,复选框居中;整行点击也可切换,勾选态由 JS 统一维护 */
+th.pickcol, td.pickcol { width: 34px; max-width: 34px; padding-left: 8px; padding-right: 4px; text-align: center; }
+td.pickcol input { accent-color: var(--accent); margin: 0; width: 13px; height: 13px; cursor: pointer; vertical-align: middle; }
+/* 已选进程 chips:配色圆点 + 名称,点击移除 */
+.proc-pick { margin-bottom: 10px; }
+.proc-pick label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proc-pick .dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; display: inline-block; }
 .empty { text-align: center; padding: 22px 10px !important; color: var(--muted); max-width: none !important; }
 .up { color: var(--red); } .down { color: var(--green); }
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; white-space: nowrap; }
