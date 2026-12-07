@@ -1,26 +1,108 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const api = async (p) => { const r = await fetch(p); return r.json(); };
-const post = async (p, body) => {
-  const r = await fetch(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-  return r.json();
-};
+// ---------------- 统一网络层 / 轻提示 ----------------
+let lastNetErr = 0;
+function toast(msg, type) {
+  let box = $("toastBox");
+  if (!box) { box = document.createElement("div"); box.id = "toastBox"; box.className = "toast-box"; document.body.appendChild(box); }
+  const el = document.createElement("div");
+  el.className = "toast " + (type || "info");
+  el.textContent = String(msg == null ? "" : msg);
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add("out"); setTimeout(() => el.remove(), 260); }, type === "error" ? 5200 : 2800);
+  while (box.children.length > 4) box.firstChild.remove();
+}
+async function request(p, opt) {
+  let r;
+  try { r = await fetch(p, opt); }
+  catch (e) {
+    const now = Date.now();
+    if (now - lastNetErr > 8000) { lastNetErr = now; toast("无法连接本地服务,请确认 ASPerf 仍在运行", "error"); }
+    return { error: "network" };
+  }
+  let j = null;
+  try { j = await r.json(); } catch (e) { j = null; }
+  if (!r.ok) return Object.assign({ error: "HTTP " + r.status }, j || {});
+  return j || {};
+}
+const api = (p) => request(p);
+const post = (p, body) => request(p, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
+});
+// 自定义确认框(替代原生 confirm,风格统一且不阻塞渲染线程)
+function confirmDialog(text, okText) {
+  return new Promise((resolve) => {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    mask.innerHTML = '<div class="modal"><div class="modal-t">' + esc(text) + '</div>'
+      + '<div class="modal-a"><button class="ghost" data-act="no">取消</button>'
+      + '<button class="danger" data-act="yes">' + esc(okText || "确定") + "</button></div></div>";
+    const done = (v) => { mask.remove(); document.removeEventListener("keydown", onKey); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") done(false); if (e.key === "Enter") done(true); };
+    mask.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-act]");
+      if (b) done(b.dataset.act === "yes"); else if (e.target === mask) done(false);
+    });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(mask);
+    const btn = mask.querySelector('[data-act="yes"]'); if (btn) btn.focus();
+  });
+}
+const debounce = (fn, ms) => { let t = null; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 const fmt = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : Number(v).toFixed(d);
 const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 // ---------------- Tab ----------------
-document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
+const TAB_ORDER = ["collect", "history", "compare"];
+function switchTab(name) {
+  const b = document.querySelector('.tab[data-tab="' + name + '"]');
+  if (!b || b.classList.contains("active")) return;
   document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
   document.querySelectorAll(".tabpage").forEach((x) => x.classList.remove("active"));
   b.classList.add("active");
-  $("tab-" + b.dataset.tab).classList.add("active");
-  if (b.dataset.tab === "history") loadSessions();
-  if (b.dataset.tab === "compare") fillCompareSelects();
-}));
+  $("tab-" + name).classList.add("active");
+  if (name === "history") loadSessions();
+  if (name === "compare") fillCompareSelects();
+  // 切回采集页时补一次绘制:隐藏期间容器宽度为 0,画布尺寸需要重新测量
+  if (name === "collect") scheduleRender();
+}
+document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+// ---------------- 主题 ----------------
+// head 内联脚本已在首屏落定 dataset.theme(避免闪烁),这里只负责切换与持久化。
+function applyTheme(t, persist) {
+  document.documentElement.dataset.theme = t;
+  if (persist) { try { localStorage.setItem("asperf.theme", t); } catch (e) { /* 隐私模式忽略 */ } }
+  const btn = $("themeBtn");
+  if (btn) { btn.textContent = t === "light" ? "◑" : "◐"; btn.title = "切换主题(T)· 当前" + (t === "light" ? "亮色" : "暗色"); }
+  // chartTheme() 以 dataset.theme 为缓存键,主题变化后自动失效重建配色;
+  // sparkline 的颜色已烘焙进像素,必须清签名缓存强制重绘。
+  _sparkSig.clear();
+  scheduleRender();
+}
+function toggleTheme() {
+  applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light", true);
+}
+$("themeBtn").addEventListener("click", toggleTheme);
 
 // ---------------- 图表 ----------------
 const PALETTE = ["#4f8cff", "#34d399", "#fbbf24", "#ff5d5d", "#a78bfa", "#22d3ee", "#f472b6", "#fb923c"];
 const chartState = new Map();   // canvasId -> {series, t0, unit}
+
+// 图表配色统一读取 CSS 设计令牌(支持亮/暗主题切换),按主题缓存避免每帧 getComputedStyle
+let _themeKey = "", _chartTheme = null;
+function chartTheme() {
+  const key = document.documentElement.dataset.theme || "dark";
+  if (_chartTheme && _themeKey === key) return _chartTheme;
+  const cs = getComputedStyle(document.documentElement);
+  const pick = (n, d) => (cs.getPropertyValue(n) || "").trim() || d;
+  _themeKey = key;
+  _chartTheme = {
+    grid: pick("--line", "#263049"), axis: pick("--muted", "#8b94ab"),
+    tick: pick("--tick", "#6b7590"), fg: pick("--fg", "#e8ecf5"),
+  };
+  return _chartTheme;
+}
 
 // 画布尺寸只由「父容器」决定,绝不读 canvas 自身宽度:
 // canvas 是替换元素,其 width 属性会参与 grid/flex 的 min-content 计算,
@@ -58,7 +140,8 @@ function drawChart(canvas, series, opts) {
   const lo = Number.isFinite(minV) ? Math.min(0, minV) : 0;
   const span = Math.max(1e-6, maxV - lo);
   // 网格
-  ctx.strokeStyle = "#263049"; ctx.fillStyle = "#8b94ab"; ctx.font = "10px system-ui"; ctx.lineWidth = 1;
+  const TH = chartTheme();
+  ctx.strokeStyle = TH.grid; ctx.fillStyle = TH.axis; ctx.font = "10px system-ui"; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
     const y = padT + ih * i / 4;
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
@@ -75,7 +158,7 @@ function drawChart(canvas, series, opts) {
     : (i) => padL + (n <= 1 ? iw / 2 : iw * i / (n - 1));
   const ys = (v) => padT + ih * (1 - (v - lo) / span);
   // 时间刻度
-  ctx.fillStyle = "#6b7590";
+  ctx.fillStyle = TH.tick;
   for (let i = 0; i <= 3; i++) {
     const tv = tStart + tSpan * i / 3;
     const x = padL + iw * i / 3;
@@ -99,7 +182,7 @@ function drawChart(canvas, series, opts) {
   series.slice(0, 8).forEach((s, si) => {
     const c = s.color || PALETTE[si % PALETTE.length];
     ctx.fillStyle = c; ctx.fillRect(lx, 4, 8, 3);
-    ctx.fillStyle = "#8b94ab";
+    ctx.fillStyle = TH.axis;
     const label = s.name.length > 16 ? s.name.slice(-16) : s.name;
     ctx.fillText(label, lx + 11, 9);
     lx += 16 + ctx.measureText(label).width;
@@ -110,9 +193,75 @@ function drawChart(canvas, series, opts) {
   });
 }
 
+// ---------------- 卡片 sparkline ----------------
+// 极简单折线 + 渐变填充,无坐标轴/图例。宽度同样只由父容器决定(见 chartSize),
+// 且只在尺寸变化时回写 width/height,避免每帧重设画布导致的清空与重排开销。
+const _sparkSig = new Map();   // canvasId -> "w|h|n|last",内容未变则跳过绘制
+function drawSpark(canvas, values, color) {
+  if (!canvas) return;
+  const n = values.length;
+  const sig0 = n ? (n + "|" + values[n - 1]) : "0";
+  const dpr = window.devicePixelRatio || 1;
+  const host = canvas.parentElement;
+  const cs = host ? getComputedStyle(host) : null;
+  const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 0;
+  const w = Math.max(40, Math.floor((host ? host.clientWidth - padX : 0) || 120));
+  const h = parseInt(canvas.dataset.h || canvas.getAttribute("height"), 10) || 22;
+  if (!canvas.dataset.h) canvas.dataset.h = String(h);
+  const sig = w + "|" + h + "|" + sig0 + "|" + color;
+  if (_sparkSig.get(canvas.id) === sig) return;
+  _sparkSig.set(canvas.id, sig);
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (canvas.width !== bw) canvas.width = bw;
+  if (canvas.height !== bh) canvas.height = bh;
+  canvas.style.width = w + "px"; canvas.style.height = h + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const vals = values.filter((v) => v != null && Number.isFinite(v));
+  if (vals.length < 2) return;
+  let lo = Infinity, hi = -Infinity;
+  for (const v of vals) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  const span = Math.max(1e-6, hi - lo);
+  const pad = 2, ih = h - pad * 2;
+  const xs = (i) => (n <= 1 ? w / 2 : w * i / (n - 1));
+  const ys = (v) => pad + ih * (1 - (v - lo) / span);
+  ctx.beginPath();
+  let started = false, firstX = 0, lastX = 0;
+  values.forEach((v, i) => {
+    if (v == null || !Number.isFinite(v)) { started = false; return; }
+    const x = xs(i), y = ys(v);
+    if (!started) { ctx.moveTo(x, y); started = true; if (!firstX) firstX = x; } else ctx.lineTo(x, y);
+    lastX = x;
+  });
+  ctx.strokeStyle = color; ctx.lineWidth = 1.3; ctx.lineJoin = "round"; ctx.stroke();
+  ctx.lineTo(lastX, h); ctx.lineTo(firstX, h); ctx.closePath();
+  ctx.globalAlpha = .16; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+}
+
+// ---------------- 卡片阈值着色 ----------------
+// lowerIsBad=true 表示「越低越差」(FPS)。达到阈值 80% 预警、超阈值超标。
+const _cardLv = new Map();
+function setCardLevel(id, level) {
+  if (_cardLv.get(id) === level) return;      // 等级未变不写 DOM
+  _cardLv.set(id, level);
+  const el = $(id);
+  if (el) el.className = "card" + (level ? " lv-" + level : "");
+}
+function levelOf(v, limit, lowerIsBad) {
+  if (v == null || !Number.isFinite(v) || !(limit > 0)) return "";
+  if (lowerIsBad) return v <= limit ? "bad" : (v <= limit * 1.2 ? "warn" : "");
+  return v >= limit ? "bad" : (v >= limit * 0.8 ? "warn" : "");
+}
+function thVal(k, def) {
+  const el = document.querySelector('[data-th="' + k + '"]');
+  const v = el && el.value !== "" ? parseFloat(el.value) : NaN;
+  return Number.isFinite(v) ? v : (defaultTh[k] != null ? defaultTh[k] : def);
+}
+
 // 游标 tooltip
 const tip = $("tooltip");
-document.querySelectorAll("canvas").forEach((cv) => {
+document.querySelectorAll("canvas:not(.spark)").forEach((cv) => {
   cv.addEventListener("mousemove", (e) => {
     const st = chartState.get(cv.id);
     if (!st || !st.n) { tip.style.display = "none"; return; }
@@ -193,6 +342,17 @@ const MAX_SAMPLES = 3600;
 let droppedBase = 0;      // 已被丢弃的样本数,用于 tooltip 全局序号
 let sessionT0 = null;     // 会话首样本时间戳(丢弃后仍保持相对时间正确)
 let renderPending = false;
+// 告警增量协议:服务端只回传 i > alertSeq 的新告警,前端本地累积
+let alertSeq = 0, alertsBuf = [];
+const MAX_ALERTS = 500;
+function resetAlerts() { alertSeq = 0; alertsBuf = []; }
+function mergeAlerts(list, seq) {
+  if (list && list.length) {
+    alertsBuf = alertsBuf.concat(list);
+    if (alertsBuf.length > MAX_ALERTS) alertsBuf = alertsBuf.slice(-MAX_ALERTS);
+  }
+  if (seq != null) alertSeq = Math.max(alertSeq, seq);
+}
 
 function windowSeconds() {
   const el = $("chartWin");
@@ -209,10 +369,21 @@ function pushSamples(list) {
     droppedBase += cut;
   }
 }
+// rAF 在页面隐藏/无头环境下会被节流甚至完全不触发,一旦回调丢失,
+// renderPending 会永久卡在 true,导致后续所有渲染请求被吞掉(界面冻结)。
+// 因此:①隐藏时直接同步渲染;②给 pending 加超时兜底,保证状态一定复位。
+let renderFallbackTimer = null;
+function flushRender() {
+  if (renderFallbackTimer) { clearTimeout(renderFallbackTimer); renderFallbackTimer = null; }
+  renderPending = false;
+  renderLive();
+}
 function scheduleRender() {
+  if (document.hidden || typeof requestAnimationFrame !== "function") { flushRender(); return; }
   if (renderPending) return;
   renderPending = true;
-  requestAnimationFrame(() => { renderPending = false; renderLive(); });
+  requestAnimationFrame(flushRender);
+  renderFallbackTimer = setTimeout(() => { if (renderPending) flushRender(); }, 250);
 }
 
 $("startBtn").addEventListener("click", async () => {
@@ -222,10 +393,16 @@ $("startBtn").addEventListener("click", async () => {
     label: $("label").value.trim(), deep: $("deep").checked,
     top_n: +$("topN").value || 0, thresholds: collectThresholds(),
   };
+  $("startBtn").disabled = true;
   const r = await post("/api/start", body);
-  if (r.error) { $("runState").textContent = "启动失败:" + r.error; return; }
+  if (r.error) {
+    $("startBtn").disabled = false;
+    $("runState").textContent = "启动失败:" + r.error;
+    toast("启动失败:" + r.error, "error");
+    return;
+  }
   sid = r.id; samples = []; since = 0; meta = null;
-  droppedBase = 0; sessionT0 = null; chartState.clear();
+  droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts();
   $("alertList").innerHTML = '<div class="muted">暂无告警</div>';
   $("startBtn").disabled = true; $("stopBtn").disabled = false;
   $("runState").textContent = "采集中 " + sid;
@@ -240,20 +417,39 @@ $("stopBtn").addEventListener("click", async () => {
   $("runState").textContent = "已停止,归档中…";
 });
 
+let pollBusy = false;
 async function poll() {
-  if (!sid) return;
-  const r = await api(`/api/session?id=${encodeURIComponent(sid)}&since=${since}`);
-  if (r.error) { $("runState").textContent = r.error; clearInterval(pollTimer); return; }
-  meta = r.meta || meta || {};
-  if (r.samples && r.samples.length) { pushSamples(r.samples); since += r.samples.length; }
-  scheduleRender();
-  renderAlerts(meta.alerts || []);
-  if (meta.status !== "running") {
-    clearInterval(pollTimer); pollTimer = null;
-    $("startBtn").disabled = false; $("stopBtn").disabled = true;
-    $("runState").textContent = `${meta.status}${meta.error ? " · " + meta.error : ""} · 共 ${droppedBase + samples.length} 样本`;
-    loadSessions();
-  }
+  if (!sid || pollBusy) return;
+  // 页面不可见时不拉数据、不渲染,回到前台由 visibilitychange 立即补一次
+  if (document.hidden) return;
+  pollBusy = true;
+  try {
+    const r = await api(`/api/session?id=${encodeURIComponent(sid)}&since=${since}&asince=${alertSeq}`);
+    if (r.error) {
+      if (r.error === "network") return;              // 网络抖动:保留轮询,等恢复
+      $("runState").textContent = r.error; clearInterval(pollTimer); pollTimer = null;
+      $("startBtn").disabled = false; $("stopBtn").disabled = true;
+      return;
+    }
+    // light meta 只含高频字段,合并进本地完整 meta(保留 thresholds/device_info 等)
+    if (r.meta) meta = Object.assign({}, meta || {}, r.meta);
+    meta = meta || {};
+    if (r.samples && r.samples.length) {
+      pushSamples(r.samples);
+      // 用服务端 total 校正游标,避免丢包/重启导致的错位
+      since = typeof r.total === "number" ? r.total : since + r.samples.length;
+    }
+    mergeAlerts(r.meta && r.meta.alerts, r.meta && r.meta.alert_seq);
+    scheduleRender();
+    renderAlerts(alertsBuf);
+    if (meta.status !== "running") {
+      clearInterval(pollTimer); pollTimer = null;
+      $("startBtn").disabled = false; $("stopBtn").disabled = true;
+      $("runState").textContent = `${meta.status}${meta.error ? " · " + meta.error : ""} · 共 ${droppedBase + samples.length} 样本`;
+      toast(meta.error ? ("采集结束:" + meta.error) : "采集完成,已归档", meta.error ? "error" : "ok");
+      loadSessions();
+    }
+  } finally { pollBusy = false; }
 }
 
 function memPct(m) {
@@ -337,8 +533,51 @@ function renderLive() {
   drawChart($("chFreq"), Array.from({ length: Math.min(nf, 8) }, (_, i) => ({
     name: "cpu" + i, values: S((s) => (s.cpu_freq_mhz || [])[i]),
   })), Object.assign({ unit: "MHz" }, CO));
+
+  // ---- 卡片微趋势 + 阈值着色(复用同一批抽稀数据,零额外计算) ----
+  const spCpu = S((s) => (s.cpu_total || {}).total);
+  const spMem = S((s) => memPct(s.mem));
+  const spTemp = S((s) => (s.thermal || []).length ? Math.max(...s.thermal.map((z) => z.temp)) : null);
+  const spFps = S((s) => (s.gfx || {}).fps_est);
+  const spJank = S((s) => (s.gfx || {}).delta_janky_pct);
+  const spPss = S((s) => (s.pkg_mem || {}).total_pss_kb ? s.pkg_mem.total_pss_kb / 1024 : null);
+  const spPsi = S((s) => (s.psi || {}).cpu_some_avg10);
+  const lvCpu = levelOf(ct.total, thVal("cpu_peak", 95));
+  const lvMem = levelOf(memPct(last.mem), thVal("mem_used_peak_pct", 90));
+  const lvTemp = levelOf(temps.length ? Math.max(...temps) : null, thVal("temp_peak", 65));
+  const lvFps = levelOf(g.fps_est, thVal("fps_min", 45), true);
+  const lvJank = levelOf(g.delta_janky_pct, thVal("janky_avg_pct", 10));
+  const lvPsi = levelOf((last.psi || {}).cpu_some_avg10, thVal("psi_cpu_some_avg10", 30));
+  const col = (lv, i) => lv === "bad" ? cssVar("--red", "#ff5d5d") : lv === "warn" ? cssVar("--amber", "#fbbf24") : PALETTE[i % PALETTE.length];
+  drawSpark($("sCpu"), spCpu, col(lvCpu, 0)); setCardLevel("kCpu", lvCpu);
+  drawSpark($("sMem"), spMem, col(lvMem, 1)); setCardLevel("kMem", lvMem);
+  drawSpark($("sTemp"), spTemp, col(lvTemp, 2)); setCardLevel("kTemp", lvTemp);
+  drawSpark($("sFps"), spFps, col(lvFps, 3)); setCardLevel("kFps", lvFps);
+  drawSpark($("sJank"), spJank, col(lvJank, 4)); setCardLevel("kJank", lvJank);
+  drawSpark($("sPss"), spPss, col("", 5)); setCardLevel("kPss", "");
+  drawSpark($("sPsi"), spPsi, col(lvPsi, 6)); setCardLevel("kPsi", lvPsi);
+
+  // ---- 采样速率/健康度文案 ----
+  const rate = $("cRate");
+  if (rate) {
+    const iv = meta && meta.interval ? meta.interval : parseFloat($("interval").value) || 1;
+    const real = samples.length > 1 ? elapsed / (samples.length - 1) : iv;
+    let txt = `实际间隔 ${fmt(real, 2)}s · 目标 ${iv}s`;
+    if (droppedBase > 0) txt += ` · 已滚动丢弃 ${droppedBase} 点`;
+    rate.textContent = txt;
+  }
   renderProcTable();
 }
+// CSS 变量读取按主题缓存:每帧 getComputedStyle 会强制样式重算,7 张卡片放大开销
+let _varTheme = null, _varCache = {};
+const cssVar = (name, fb) => {
+  const t = document.documentElement.dataset.theme || "dark";
+  if (_varTheme !== t) { _varTheme = t; _varCache = {}; }
+  if (_varCache[name] === undefined) {
+    _varCache[name] = getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fb;
+  }
+  return _varCache[name];
+};
 const kbMb = (v) => (v == null ? null : v / 1024);
 
 function renderAlerts(alerts) {
@@ -357,7 +596,20 @@ $("alertClear").addEventListener("click", () => {
 // ---------------- 进程排行 + 下钻 ----------------
 const PROC_SORT_KEY = { cpu: "cpu_norm", rss: "rss_kb", threads: "threads", fd_count: "fd_count", read_kbps: "read_kbps", write_kbps: "write_kbps" };
 let drillName = null;
-
+const PROC_COLS = [
+  (p) => String(p.pid),
+  (p) => p.name || "",
+  (p) => fmt(p.cpu_norm != null ? p.cpu_norm : p.cpu),
+  (p) => fmt(p.cpu_sys),
+  (p) => fmt((p.rss_kb || 0) / 1024),
+  (p) => (p.threads == null ? "-" : String(p.threads)),
+  (p) => (p.fd_count == null ? "-" : String(p.fd_count)),
+  (p) => fmt(p.majflt_ps),
+  (p) => fmt(p.read_kbps),
+  (p) => fmt(p.write_kbps),
+  (p) => p.state || "-",
+];
+// 行级 diff:只在内容真正变化时写 DOM,避免每秒重建 60×11 个单元格
 function renderProcTable() {
   const last = samples[samples.length - 1];
   if (!last) return;
@@ -366,33 +618,71 @@ function renderProcTable() {
   let rows = (last.procs || []).slice();
   if (kw) rows = rows.filter((p) => (p.name || "").toLowerCase().includes(kw));
   rows.sort((a, b) => (b[key] || 0) - (a[key] || 0));
-  $("procTable").querySelector("tbody").innerHTML = rows.slice(0, 60).map((p) => `
-    <tr class="clickable${drillName === p.name ? " sel" : ""}" data-name="${esc(p.name)}">
-      <td>${p.pid}</td><td title="${esc(p.args || "")}">${esc(p.name)}</td>
-      <td>${fmt(p.cpu_norm != null ? p.cpu_norm : p.cpu)}</td><td>${fmt(p.cpu_sys)}</td>
-      <td>${fmt((p.rss_kb || 0) / 1024)}</td><td>${p.threads == null ? "-" : p.threads}</td>
-      <td>${p.fd_count == null ? "-" : p.fd_count}</td><td>${fmt(p.majflt_ps)}</td>
-      <td>${fmt(p.read_kbps)}</td><td>${fmt(p.write_kbps)}</td><td>${esc(p.state || "-")}</td>
-    </tr>`).join("") || '<tr><td colspan="11" class="muted">无数据</td></tr>';
-  $("procTable").querySelectorAll("tr.clickable").forEach((tr) => {
-    tr.addEventListener("click", () => openDrill(tr.dataset.name));
+  rows = rows.slice(0, 60);
+  const tb = $("procTable").querySelector("tbody");
+  if (!rows.length) {
+    if (tb.dataset.empty !== "1") {
+      tb.innerHTML = '<tr><td colspan="11" class="muted empty">无匹配进程</td></tr>';
+      tb.dataset.empty = "1";
+    }
+    return;
+  }
+  if (tb.dataset.empty === "1") { tb.innerHTML = ""; tb.dataset.empty = "0"; }
+  while (tb.children.length > rows.length) tb.lastChild.remove();
+  rows.forEach((p, ri) => {
+    let tr = tb.children[ri];
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.className = "clickable";
+      for (let c = 0; c < PROC_COLS.length; c++) tr.appendChild(document.createElement("td"));
+      tb.appendChild(tr);
+    }
+    if (tr.dataset.name !== p.name) {
+      tr.dataset.name = p.name;
+      tr.children[1].title = p.args || "";
+    }
+    const sel = drillName === p.name ? "clickable sel" : "clickable";
+    if (tr.className !== sel) tr.className = sel;
+    for (let c = 0; c < PROC_COLS.length; c++) {
+      const txt = PROC_COLS[c](p);
+      const td = tr.children[c];
+      if (td.textContent !== txt) td.textContent = txt;
+    }
   });
 }
-$("procFilter").addEventListener("input", renderProcTable);
+// 事件委托:整表只绑一次,行增删无需重新绑定
+$("procTable").querySelector("tbody").addEventListener("click", (e) => {
+  const tr = e.target.closest("tr.clickable");
+  if (tr && tr.dataset.name) openDrill(tr.dataset.name);
+});
+$("procFilter").addEventListener("input", debounce(renderProcTable, 150));
 $("procSort").addEventListener("change", renderProcTable);
 $("chartWin").addEventListener("change", scheduleRender);
-window.addEventListener("resize", scheduleRender);
+window.addEventListener("resize", debounce(scheduleRender, 120));
+// 回到前台立即补一次数据与渲染(后台期间已暂停轮询)
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (pollTimer) poll(); else scheduleRender();
+});
 
 async function openDrill(name) {
-  drillName = name;
+  drillName = name; drillSig = "";
   $("drillPanel").style.display = "block";
   $("drillTitle").textContent = "进程趋势:" + name;
   renderProcTable();
   await refreshDrill();
 }
+let drillBusy = false, drillSig = "";
 async function refreshDrill() {
-  if (!drillName || !sid) return;
+  if (!drillName || !sid || drillBusy || document.hidden) return;
+  // 样本数未变化则跳过重绘(服务端 trend 已带缓存,这里再省一次序列化与绘制)
+  const sig = drillName + "|" + (droppedBase + samples.length);
+  if (sig === drillSig) return;
+  drillBusy = true;
+  try {
   const r = await api(`/api/trend?id=${encodeURIComponent(sid)}&name=${encodeURIComponent(drillName)}`);
+  if (r.error) return;
+  drillSig = sig;
   let pts = r.points || [];
   if (pts.length > 240) {
     const step = Math.ceil(pts.length / 240), thin = [];
@@ -416,11 +706,44 @@ async function refreshDrill() {
     { name: "写 KB/s", values: V("write_kbps") },
     { name: "主缺页/s", values: V("majflt_ps"), color: "#ff5d5d" },
   ], Object.assign({}, CO));
+  } finally { drillBusy = false; }
 }
 $("drillClose").addEventListener("click", () => {
-  $("drillPanel").style.display = "none"; drillName = null; renderProcTable();
+  $("drillPanel").style.display = "none"; drillName = null; drillSig = ""; renderProcTable();
 });
-setInterval(() => { if (pollTimer && drillName) refreshDrill(); }, 3000);
+setInterval(() => { if (pollTimer && drillName && !document.hidden) refreshDrill(); }, 3000);
+
+// ---------------- 全局快捷键 ----------------
+// S 开始/停止 · 1/2/3 切页签 · T 主题 · / 聚焦进程过滤 · Esc 关闭下钻。
+// 输入控件聚焦或带修饰键时一律放行,避免吞掉正常输入与浏览器快捷键。
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const t = e.target;
+  const tag = t && t.tagName ? t.tagName.toLowerCase() : "";
+  const typing = tag === "input" || tag === "textarea" || tag === "select" || (t && t.isContentEditable);
+  if (e.key === "Escape") {
+    // 弹窗自带 Esc 处理(见 confirmDialog),此处只负责下钻面板
+    if (document.querySelector(".modal-mask")) return;
+    if ($("drillPanel").style.display !== "none") { $("drillClose").click(); e.preventDefault(); }
+    else if (typing) t.blur();
+    return;
+  }
+  if (typing) return;
+  if (e.key >= "1" && e.key <= "3") { switchTab(TAB_ORDER[+e.key - 1]); e.preventDefault(); return; }
+  const k = e.key.toLowerCase();
+  if (k === "t") { toggleTheme(); e.preventDefault(); return; }
+  if (k === "s") {
+    const b = pollTimer ? $("stopBtn") : $("startBtn");
+    if (!b.disabled) b.click();
+    e.preventDefault(); return;
+  }
+  if (e.key === "/") {
+    switchTab("collect");
+    const f = $("procFilter");
+    if (f) { f.focus(); f.select(); }
+    e.preventDefault();
+  }
+});
 
 // ---------------- 历史 ----------------
 const SYS_LABELS = {
@@ -444,19 +767,28 @@ async function loadSessions() {
       <td>${esc(s.package || "-")}</td><td>${fmt(s.interval, 1)}s</td><td>${s.sample_count}</td>
       <td><span class="badge ${esc(s.status)}">${esc(s.status)}</span></td>
       <td>${esc(s.started_at || "")}</td>
-      <td><button class="linkbtn" onclick="showSummary('${esc(s.id)}')">分析</button>
-          <button class="linkbtn danger" onclick="delSession('${esc(s.id)}')">删除</button></td>
-    </tr>`).join("") || '<tr><td colspan="9" class="muted">暂无会话</td></tr>';
+      <td><button class="linkbtn" data-act="sum" data-id="${esc(s.id)}">分析</button>
+          <button class="linkbtn danger" data-act="del" data-id="${esc(s.id)}">删除</button></td>
+    </tr>`).join("") || '<tr><td colspan="9" class="muted empty">暂无会话,先在「实时采集」开始一次测试</td></tr>';
   fillCompareSelects();
 }
 $("refreshSessions").addEventListener("click", loadSessions);
+// 事件委托替代内联 onclick:避免字符串拼接注入,且行重建无需重绑
+$("sessTable").querySelector("tbody").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  if (b.dataset.act === "sum") showSummary(b.dataset.id);
+  else if (b.dataset.act === "del") delSession(b.dataset.id);
+});
 
-window.delSession = async (id) => {
-  if (!confirm("删除会话 " + id + "?")) return;
-  await post("/api/delete", { id });
+async function delSession(id) {
+  if (!(await confirmDialog("确定删除会话 " + id + "?归档数据将一并移除,不可恢复。", "删除"))) return;
+  const r = await post("/api/delete", { id });
+  if (r.error) { toast("删除失败:" + r.error, "error"); return; }
   if (curSumId === id) { $("summaryPanel").style.display = "none"; curSumId = null; }
+  toast("已删除 " + id, "ok");
   loadSessions();
-};
+}
 
 function rangeParams() {
   const a = parseFloat($("rangeStart").value), b = parseFloat($("rangeEnd").value);
@@ -466,13 +798,14 @@ function rangeParams() {
   return q;
 }
 
-window.showSummary = async (id) => {
+async function showSummary(id) {
   curSumId = id;
   document.querySelector('.tab[data-tab="history"]').click();
   const q = rangeParams();
-  const s = await api(`/api/summary?id=${encodeURIComponent(id)}${q}`);
-  if (s.error) { alert(s.error); return; }
   $("summaryPanel").style.display = "block";
+  $("sumTitle").textContent = "分析中…";
+  const s = await api(`/api/summary?id=${encodeURIComponent(id)}${q}`);
+  if (s.error) { $("sumTitle").textContent = "分析失败"; toast("分析失败:" + s.error, "error"); return; }
   $("sumTitle").textContent = `${s.meta.label || s.meta.id} · ${s.sample_count}样本 / ${fmt(s.duration_s, 1)}s · ${s.ncpu || "?"}核`;
   $("exportLink").href = `/api/export?id=${encodeURIComponent(id)}${q}`;
   $("csvLink").href = `/api/csv?id=${encodeURIComponent(id)}${q}`;
@@ -493,7 +826,7 @@ window.showSummary = async (id) => {
       <td>${fmt(p.read_kbps_avg)}</td><td>${fmt(p.write_kbps_avg)}</td>
       <td>${p.restart_hint ? '<span class="down">是</span>' : "否"}</td></tr>`).join("")
     || '<tr><td colspan="12" class="muted">无进程数据</td></tr>';
-};
+}
 
 function verdictBadge(v, tag) {
   if (!v) return "";
@@ -531,9 +864,11 @@ function deltaCell(d) {
 }
 $("cmpBtn").addEventListener("click", async () => {
   const a = $("cmpA").value, b = $("cmpB").value;
-  if (!a || !b || a === b) { alert("请选择两个不同的会话"); return; }
+  if (!a || !b || a === b) { toast("请选择两个不同的会话", "error"); return; }
+  $("cmpBtn").disabled = true;
   const r = await api(`/api/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
-  if (r.error) { alert(r.error); return; }
+  $("cmpBtn").disabled = false;
+  if (r.error) { toast("对比失败:" + r.error, "error"); return; }
   $("cmpResult").style.display = "block";
   $("cmpVerdict").innerHTML = verdictBadge(r.verdict_a, "A") + verdictBadge(r.verdict_b, "B");
   $("cmpSysTable").querySelector("tbody").innerHTML = Object.keys(r.system).map((k) => {
@@ -552,10 +887,12 @@ $("cmpBtn").addEventListener("click", async () => {
 
 // ---------------- 初始化 ----------------
 (async function init() {
+  // head 脚本已落定主题,这里只回填按钮字符/title(不写 localStorage)
+  applyTheme(document.documentElement.dataset.theme || "dark", false);
   await loadDevices();
   await initThresholds();
   await loadSessions();
-  setInterval(loadDevices, 15000);
+  setInterval(() => { if (!document.hidden) loadDevices(); }, 15000);
   // 刷新页面后自动接管仍在运行的会话(避免"重开页面图表从零开始/无法停止")
   try {
     const list = await api("/api/sessions");
@@ -563,7 +900,7 @@ $("cmpBtn").addEventListener("click", async () => {
     const run = arr.find((s) => s.status === "running");
     if (run) {
       sid = run.id; samples = []; since = 0; meta = null;
-      droppedBase = 0; sessionT0 = null; chartState.clear();
+      droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts();
       $("startBtn").disabled = true; $("stopBtn").disabled = false;
       $("runState").textContent = "已接管运行中的采集 " + sid;
       clearInterval(pollTimer);

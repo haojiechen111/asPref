@@ -12,6 +12,7 @@
 import argparse
 import errno
 import glob
+import gzip
 import html as _htmlmod
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from urllib.request import urlopen
@@ -265,6 +267,38 @@ def _is_self_proc(p):
     return name == "top"
 
 
+def _parse_self_pids(text):
+    """从 `ps -A -o PID,PPID,ARGS` 输出里解析 adbd 及其后代进程 PID。
+
+    这些是采集链路自身(adbd / process-tracker / sh -c …),既不该出现在 Top 榜,
+    也是判断 fd/io 权限的"对照组":它们与 shell 同上下文,/proc 一定可读。
+    """
+    tree = {}          # pid -> ppid(全量,用于向下展开)
+    roots = set()      # adbd / process-tracker / 当前 shell
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("SELF:"):
+            try:
+                roots.add(int(line[5:].split(":")[0]))
+            except (ValueError, IndexError):
+                pass
+            continue
+        cols = line.split(None, 2)
+        if len(cols) < 3 or not cols[0].isdigit() or not cols[1].isdigit():
+            continue
+        pid, ppid, args = int(cols[0]), int(cols[1]), cols[2]
+        tree[pid] = ppid
+        if "adbd" in args or "process-tracker" in args:
+            roots.add(pid)
+    out = set(roots)
+    for _ in range(4):     # 逐层展开:adbd → sh -c → top/cat/grep …
+        added = {p for p, pp in tree.items() if pp in out and p not in out}
+        if not added:
+            break
+        out |= added
+    return out
+
+
 _SIZE_RE = re.compile(r"^[\d.]+[kKmMgGtT]?$")
 _STATE_SET = set("RSDTtXZPIKWr")
 
@@ -423,10 +457,16 @@ def parse_thermal(text):
 # ---- 进程级 /proc 深度指标(单次 shell 批量拉取) ----
 
 PROC_HDR_RE = re.compile(r"^===P:(\d+)===$")
+# /proc/<pid>/io 的行形态,用于在 stat/io 合并输出中自动识别边界
+_PROC_IO_LINE_RE = re.compile(r"^(rchar|wchar|syscr|syscw|read_bytes|write_bytes|cancelled_write_bytes):\s*\d+$")
 
 
 PAGE_KB = 4          # Android/Linux 常见页大小 4KB(rss 字段单位为页)
 USER_HZ = 100.0      # /proc/<pid>/stat 中 utime/stime 的时钟节拍
+FD_EVERY = 5         # fd 数量每 N 个样本实采一次(遍历目录项开销大,趋势为分钟级)
+PKGMEM_EVERY = 3     # dumpsys meminfo 每 N 个样本实采一次(binder 往返 ~0.34s)
+STATUS_EVERY = 4     # /proc/<pid>/status 每 N 个样本实采一次(per-pid grep ~0.29s)
+SELF_EVERY = 7       # 全量 ps(进程树,约 36KB)每 N 个样本刷新一次,其余轮沿用缓存
 
 
 def parse_proc_detail(text):
@@ -461,9 +501,19 @@ def parse_proc_detail(text):
         if not s:
             continue
         if mode == "stat":
+            # stat 与 io 已合并为一次 cat(省一半 fork),io 行形如 "read_bytes: 123"。
+            # 这里按形态自动切换,兼容旧的显式 --IO-- 分隔符。
+            if _PROC_IO_LINE_RE.match(s):
+                mode = "io"
+                k, _, v = s.partition(":")
+                try:
+                    rec[k] = int(v.strip())
+                except ValueError:
+                    pass
+                continue
             # comm 可能含空格/括号,用最后一个 ')' 切分
             rp = s.rfind(")")
-            if rp < 0:
+            if rp < 0 or "utime" in rec:
                 continue
             fields = s[rp + 1:].split()
             # fields[0]=state(第3字段), utime=第14 -> idx 11
@@ -543,18 +593,31 @@ def parse_dumpsys_meminfo(text):
     return out
 
 
-def build_proc_cmd(pids):
-    """构造批量读取进程 /proc 的 shell(单次往返)。"""
+def build_proc_cmd(pids, with_fd=True, with_status=True):
+    """构造批量读取进程 /proc 的 shell(单次往返)。
+
+    性能要点(真机实测,15 个进程):
+      * stat 与 io 合并成一次 `cat a b`,省掉一半 fork/exec —— 1.48s → 1.04s;
+      * `ls /proc/<pid>/fd | wc -l` 需要遍历上千个目录项,单项就占 ~0.46s,
+        因此 fd 数量按低频采样(with_fd=False 时整段跳过)—— 1.04s → 0.58s;
+      * per-pid `grep status` 再占 ~0.29s,而 VmRSS/VmSwap/Threads 都能从
+        stat(rss_pages、num_threads)近似或精确得到,故 status 同样低频采集。
+    cat 多文件时会把内容顺序拼接,stat 恒为单行,故解析侧用 "--IO--"/rfind(')')
+    区分即可,无需显式分隔符。
+    """
     if not pids:
         return ""
     parts = []
     for pid in pids:
-        parts.append(
-            f"echo '===P:{pid}==='; cat /proc/{pid}/stat 2>/dev/null; "
-            f"echo '--IO--'; cat /proc/{pid}/io 2>/dev/null; "
-            f"echo '--ST--'; grep -E '^(VmRSS|VmSwap|Threads|FDSize):' /proc/{pid}/status 2>/dev/null; "
-            f"echo '--FD--'; ls /proc/{pid}/fd 2>/dev/null | wc -l; "
+        seg = (
+            f"echo '===P:{pid}==='; cat /proc/{pid}/stat /proc/{pid}/io 2>/dev/null; "
         )
+        if with_status:
+            seg += (f"echo '--ST--'; grep -E '^(VmRSS|VmSwap|Threads|FDSize):' "
+                    f"/proc/{pid}/status 2>/dev/null; ")
+        if with_fd:
+            seg += f"echo '--FD--'; ls /proc/{pid}/fd 2>/dev/null | wc -l; "
+        parts.append(seg)
     return "".join(parts)
 
 
@@ -604,9 +667,15 @@ class Session:
         self.ncpu = 0
         self.alerts = []           # 实时告警(去重后追加)
         self._alert_seen = set()
+        self._alert_seq = 0
         self._prev_proc = {}       # pid -> 上一轮 /proc 明细
         self._prev_ts = None
         self._prev_meminfo_pkg = None
+        self._tick = 0             # 采样计数,用于低频指标调度
+        self._last_fd = {}         # pid -> 最近一次真实 fd 数(低频采样时沿用)
+        self._last_pkgmem = None   # 最近一次 dumpsys meminfo 结果(低频采样时沿用)
+        self._last_swap = {}       # pid -> 最近一次 VmSwap(status 低频采样时沿用)
+        self._shell_pids = set()   # adbd 及其子进程(采集自身),用于剔除与权限判定
 
     def start(self):
         self._thread.start()
@@ -614,7 +683,18 @@ class Session:
     def stop(self):
         self._stop.set()
 
-    def to_meta(self):
+    def to_meta(self, light=False):
+        """light=True 用于列表页/高频轮询:不带 alerts 与 thresholds,体积可小一个量级。"""
+        if light:
+            return {
+                "id": self.id, "serial": self.serial, "interval": self.interval,
+                "duration": self.duration, "package": self.package, "label": self.label,
+                "status": self.status, "error": self.error,
+                "started_at": self.started_at, "stopped_at": self.stopped_at,
+                "sample_count": len(self.samples), "ncpu": self.ncpu,
+                "deep": self.deep, "top_n": self.top_n,
+                "alert_count": len(self.alerts),
+            }
         return {
             "id": self.id, "serial": self.serial, "interval": self.interval,
             "duration": self.duration, "package": self.package, "label": self.label,
@@ -666,7 +746,9 @@ class Session:
             if sig in self._alert_seen and len(self.alerts) and ts - self.alerts[-1]["ts"] < 30:
                 continue
             self._alert_seen.add(sig)
-            self.alerts.append({"ts": ts, "key": key, "msg": msg, "level": level})
+            self._alert_seq += 1
+            self.alerts.append({"i": self._alert_seq, "ts": ts, "key": key,
+                                "msg": msg, "level": level})
         if len(self.alerts) > 500:
             self.alerts = self.alerts[-500:]
 
@@ -764,16 +846,30 @@ class Session:
             "for c in /sys/devices/system/cpu/cpu[0-9]*; do "
             "cat $c/cpufreq/scaling_cur_freq 2>/dev/null || echo 0; done; "
         )
+        # dumpsys meminfo 单次约 0.34s(binder 往返 + 全量 PSS 统计),而 PSS 变化是秒级趋势,
+        # 每 PKGMEM_EVERY 个样本采一次即可,其余样本沿用上次值。
+        self._tick += 1
+        # 采集自身(adbd 子进程树)的 PID/PPID:用于剔除噪声,并判定 fd/io 是否真的不可读。
+        # adbd 的子进程与 shell 同 SELinux 上下文,/proc/<pid>/fd、io 一定可读,若混入
+        # procs 会让"全局能力缺失"判定失效。全量 ps 约 36KB/轮,故每 SELF_EVERY 轮刷新一次。
+        if self._tick % SELF_EVERY == 1 or not self._shell_pids:
+            combo += ("echo '===ASPERF_SELF==='; echo \"SELF:$$:$PPID\"; "
+                      "ps -A -o PID,PPID,ARGS 2>/dev/null; ")
+        want_pkgmem = bool(self.package) and (self._tick % PKGMEM_EVERY == 1)
         if self.package:
-            combo += (f"echo '===ASPERF_GFX==='; dumpsys gfxinfo {self.package} 2>/dev/null; "
-                      f"echo '===ASPERF_PKGMEM==='; dumpsys meminfo {self.package} 2>/dev/null; ")
+            combo += f"echo '===ASPERF_GFX==='; dumpsys gfxinfo {self.package} 2>/dev/null; "
+            if want_pkgmem:
+                combo += f"echo '===ASPERF_PKGMEM==='; dumpsys meminfo {self.package} 2>/dev/null; "
         combo += "echo '===ASPERF_END==='"
         text = adb_shell(self.serial, combo, timeout=max(25, self.interval * 4))
         if "===ASPERF_STAT===" not in text:
             return None
         sections = self._split_sections(text)
 
-        procs = [p for p in parse_top(sections.get("top", "")) if not _is_self_proc(p)]
+        if "self" in sections:
+            self._shell_pids = _parse_self_pids(sections["self"])
+        procs = [p for p in parse_top(sections.get("top", ""))
+                 if not _is_self_proc(p) and p["pid"] not in self._shell_pids]
         stat, cores = parse_proc_stat(sections.get("stat", ""))
         cpu_total = cpu_delta_pct(prev_stat, stat)
         core_pcts = []
@@ -825,7 +921,12 @@ class Session:
                     gfx["dt_s"] = round(dt, 3)
                     gfx["fps_est"] = round(max(0, df) / dt, 1)   # 真实墙钟 Δt
                     gfx["delta_janky_pct"] = round(dj * 100.0 / df, 2) if df > 0 else 0.0
-            pkg_mem = parse_dumpsys_meminfo(sections.get("pkgmem", ""))
+            if want_pkgmem:
+                pkg_mem = parse_dumpsys_meminfo(sections.get("pkgmem", "")) or self._last_pkgmem
+                if pkg_mem:
+                    self._last_pkgmem = pkg_mem
+            else:
+                pkg_mem = self._last_pkgmem
 
         # 进程级深度指标:对 CPU Top N + 目标应用进程读取 /proc
         detail = {}
@@ -836,11 +937,29 @@ class Session:
                     if p["name"] == self.package or p["name"].startswith(self.package + ":"):
                         if p["pid"] not in targets:
                             targets.append(p["pid"])
-            pcmd = build_proc_cmd(targets[:40])
+            # fd 数量需要遍历 /proc/<pid>/fd 全部目录项,单次约占深度采集的 45%,
+            # 而 fd 泄漏是分钟级趋势,无需每秒精确 —— 每 FD_EVERY 个样本采一次。
+            with_fd = (self._tick % FD_EVERY == 1)
+            # status 里的 VmRSS/VmSwap/Threads 变化同样是秒级趋势,低频采集即可;
+            # 其余样本用 stat 的 rss_pages 兜底 RSS,swap 沿用上次值。
+            with_status = (self._tick % STATUS_EVERY == 1)
+            pcmd = build_proc_cmd(targets[:40], with_fd=with_fd, with_status=with_status)
             if pcmd:
                 ptext = adb_shell(self.serial, pcmd + "echo '===ASPERF_PEND==='",
                                   timeout=max(20, self.interval * 3))
                 detail = parse_proc_detail(ptext)
+            if not with_fd:
+                # 沿用上一次已知的 fd 数,避免图表出现锯齿状空洞
+                for pid, d in detail.items():
+                    if "fd_count" not in d and pid in self._last_fd:
+                        d["fd_count"] = self._last_fd[pid]
+            for pid, d in detail.items():
+                if d.get("fd_count") is not None:
+                    self._last_fd[pid] = d["fd_count"]
+                if d.get("vm_swap_kb") is not None:
+                    self._last_swap[pid] = d["vm_swap_kb"]
+                elif pid in self._last_swap:
+                    d["vm_swap_kb"] = self._last_swap[pid]
         hz = USER_HZ
         for p in procs:
             d = detail.get(p["pid"])
@@ -895,35 +1014,115 @@ class Session:
 
     def _archive(self):
         path = os.path.join(DATA_DIR, f"{self.id}.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"meta": self.to_meta(), "samples": self.samples}, f, ensure_ascii=False)
+        tmp = path + ".tmp"
+        payload = {"meta": self.to_meta(), "samples": self.samples}
+        # 紧凑分隔符 + 原子落盘,避免半截文件被列表页读到
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+        invalidate_session_cache(self.id)
 
 
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
 
 
+# ---------------- 缓存层(全部按 mtime+size 失效,零第三方依赖) ----------------
+
+_STATIC_CACHE = OrderedDict()   # path -> (tag, raw, gzip_bytes)
+_ARCHIVE_CACHE = OrderedDict()  # sid  -> (tag, data)
+_META_CACHE = OrderedDict()     # sid  -> (tag, meta)
+_RESULT_CACHE = OrderedDict()   # key  -> value
+_CACHE_LOCK = threading.Lock()
+_MAX_ARCHIVE = 6                # 归档全量最多驻留 6 份,防内存膨胀
+_MAX_RESULT = 48
+
+
+def _lru_get(cache, key, tag=None):
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is None:
+            return None
+        if tag is not None and hit[0] != tag:
+            cache.pop(key, None)
+            return None
+        cache.move_to_end(key)
+        return hit
+
+
+def _lru_put(cache, key, value, cap):
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)
+
+
+def _file_tag(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return "%x-%x" % (int(st.st_mtime), st.st_size)
+
+
 def load_archived(sid):
+    """带 LRU + mtime 校验的归档读取,避免每次请求都反序列化整份 JSON。"""
     path = os.path.join(DATA_DIR, f"{sid}.json")
-    if os.path.isfile(path):
+    tag = _file_tag(path)
+    if tag is None:
+        return None
+    hit = _lru_get(_ARCHIVE_CACHE, sid, tag)
+    if hit:
+        return hit[1]
+    try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    return None
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    _lru_put(_ARCHIVE_CACHE, sid, (tag, data), _MAX_ARCHIVE)
+    return data
+
+
+def _archived_meta(sid):
+    """列表页只需要 meta:命中缓存则完全不读样本体。"""
+    path = os.path.join(DATA_DIR, f"{sid}.json")
+    tag = _file_tag(path)
+    if tag is None:
+        return None
+    hit = _lru_get(_META_CACHE, sid, tag)
+    if hit:
+        return hit[1]
+    data = load_archived(sid)
+    if not data:
+        return None
+    meta = data.get("meta")
+    if meta:
+        _lru_put(_META_CACHE, sid, (tag, meta), 256)
+    return meta
+
+
+def invalidate_session_cache(sid):
+    with _CACHE_LOCK:
+        _ARCHIVE_CACHE.pop(sid, None)
+        _META_CACHE.pop(sid, None)
+        for k in [k for k in _RESULT_CACHE if isinstance(k, tuple) and sid in k[:2]]:
+            _RESULT_CACHE.pop(k, None)
 
 
 def list_sessions():
     out = {}
     with SESSIONS_LOCK:
         for sid, s in SESSIONS.items():
-            out[sid] = s.to_meta()
+            out[sid] = s.to_meta(light=True)
     for fn in os.listdir(DATA_DIR):
         if fn.endswith(".json"):
             sid = fn[:-5]
             if sid not in out:
-                data = load_archived(sid)
-                if data:
-                    out[sid] = data["meta"]
-    return sorted(out.values(), key=lambda m: m["started_at"], reverse=True)
+                meta = _archived_meta(sid)
+                if meta:
+                    out[sid] = meta
+    return sorted(out.values(), key=lambda m: m.get("started_at", ""), reverse=True)
 
 
 # ---------------- 统计与对比 ----------------
@@ -1124,6 +1323,11 @@ def detect_unavailable(samples, meta=None):
             lambda s: any((p.get("fd_count") or 0) > 0 for p in s.get("procs", []))):
         out.append({"key": "fd", "label": "进程 FD 数",
                     "reason": "SELinux 禁止 shell 读取其他进程 /proc/<pid>/fd,FD 列恒为 0(非真实值)"})
+    if (meta or {}).get("deep") and _none_all(
+            lambda s: any(p.get("read_kbps") is not None or p.get("write_kbps") is not None
+                          for p in s.get("procs", []))):
+        out.append({"key": "proc_io", "label": "进程 IO 速率",
+                    "reason": "/proc/<pid>/io 被 SELinux 拒绝(shell 用户无权读取其他进程),读写 KB/s 与系统调用速率为空"})
     if (meta or {}).get("package") and _none_all(lambda s: s.get("gfx")):
         out.append({"key": "gfx", "label": "帧率 / 卡顿",
                     "reason": f"dumpsys gfxinfo {(meta or {}).get('package')} 无有效帧数据(应用未在后台前台渲染、包名有误或系统不支持)"})
@@ -1338,26 +1542,83 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+    # ---- 传输层优化:gzip + ETag/304 ----
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
 
-    def _file(self, path, ctype):
-        try:
-            with open(path, "rb") as f:
-                body = f.read()
-        except OSError:
-            self._json({"error": "not found"}, 404)
-            return
+    def _send_body(self, body, ctype, extra=None, cache=None):
+        """统一出口:>1KB 且客户端支持时 gzip;可选 ETag 协商缓存。"""
+        etag = None
+        if cache is not None:
+            etag = '"%s"' % cache
+            if (self.headers.get("If-None-Match") or "") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        enc = None
+        if len(body) > 1024 and self._accepts_gzip():
+            body = gzip.compress(body, 5)
+            enc = "gzip"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if enc:
+            self.send_header("Content-Encoding", enc)
+            self.send_header("Vary", "Accept-Encoding")
+        if etag:
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if code != 200:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self._send_body(body, "application/json; charset=utf-8",
+                        extra={"Cache-Control": "no-store"})
+
+    def _file(self, path, ctype):
+        try:
+            st = os.stat(path)
+        except OSError:
+            self._json({"error": "not found"}, 404)
+            return
+        tag = "%x-%x" % (int(st.st_mtime), st.st_size)
+        cached = _STATIC_CACHE.get(path)
+        if not cached or cached[0] != tag:
+            try:
+                with open(path, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                self._json({"error": "not found"}, 404)
+                return
+            gz = gzip.compress(raw, 6) if len(raw) > 1024 else None
+            cached = (tag, raw, gz)
+            _STATIC_CACHE[path] = cached
+        _, raw, gz = cached
+        if gz is not None and self._accepts_gzip():
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("ETag", '"%s-g"' % tag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(gz)))
+            self.end_headers()
+            self.wfile.write(gz)
+            return
+        self._send_body(raw, ctype, cache=tag)
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1367,7 +1628,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._file(os.path.join(WEB_DIR, "index.html"), "text/html; charset=utf-8")
         if p.startswith("/static/"):
             fn = os.path.basename(p)
-            ctype = {"js": "application/javascript", "css": "text/css", "svg": "image/svg+xml"}
+            ctype = {"js": "application/javascript", "css": "text/css", "svg": "image/svg+xml",
+                     "html": "text/html", "json": "application/json", "png": "image/png",
+                     "ico": "image/x-icon", "woff2": "font/woff2", "map": "application/json"}
             ext = fn.rsplit(".", 1)[-1]
             return self._file(os.path.join(WEB_DIR, fn), ctype.get(ext, "application/octet-stream") + "; charset=utf-8")
         if p == "/api/devices":
@@ -1379,27 +1642,50 @@ class Handler(BaseHTTPRequestHandler):
             with SESSIONS_LOCK:
                 s = SESSIONS.get(sid)
             if s:
-                since = int(q.get("since", ["0"])[0])
-                return self._json({"meta": s.to_meta(), "samples": s.samples[since:], "since": since})
+                since = max(0, int(q.get("since", ["0"])[0]))
+                n = len(s.samples)
+                # 增量轮询:只回传新增样本 + 轻量 meta;无新增时返回空数组(极小报文)
+                meta = s.to_meta(light=(since > 0))
+                if since > 0:
+                    asince = max(0, int(q.get("asince", ["0"])[0]))
+                    meta["alerts"] = [a for a in s.alerts[-200:] if a.get("i", 0) > asince]
+                    meta["alert_seq"] = s._alert_seq
+                return self._json({"meta": meta, "samples": s.samples[since:n],
+                                   "since": since, "total": n})
             data = load_archived(sid)
             if data:
                 return self._json(data)
             return self._json({"error": "session not found"}, 404)
         if p == "/api/summary":
             sid = q.get("id", [""])[0]
-            data = self._get_data(sid)
-            if not data:
+            st, en = _num(q.get("start")), _num(q.get("end"))
+            ver = self._data_version(sid)
+            key = self._cache_key("sum", sid, ver, st, en)
+
+            def calc():
+                data = self._get_data(sid)
+                return summarize(slice_samples(data, st, en)) if data else None
+
+            res = self._cached_result(key, calc)
+            if res is None:
                 return self._json({"error": "session not found"}, 404)
-            data = slice_samples(data, _num(q.get("start")), _num(q.get("end")))
-            return self._json(summarize(data))
+            return self._json(res)
         if p == "/api/trend":
-            data = self._get_data(q.get("id", [""])[0])
-            if not data:
-                return self._json({"error": "session not found"}, 404)
+            sid = q.get("id", [""])[0]
             name = q.get("name", [""])[0]
             if not name:
                 return self._json({"error": "缺少进程名 name"}, 400)
-            return self._json(proc_trend(slice_samples(data, _num(q.get("start")), _num(q.get("end"))), name))
+            st, en = _num(q.get("start")), _num(q.get("end"))
+            key = self._cache_key("trend", sid, self._data_version(sid), name, st, en)
+
+            def calc():
+                data = self._get_data(sid)
+                return proc_trend(slice_samples(data, st, en), name) if data else None
+
+            res = self._cached_result(key, calc)
+            if res is None:
+                return self._json({"error": "session not found"}, 404)
+            return self._json(res)
         if p == "/api/csv":
             sid = q.get("id", [""])[0]
             data = self._get_data(sid)
@@ -1411,19 +1697,23 @@ class Handler(BaseHTTPRequestHandler):
             suffix = ("_" + re.sub(r"[^\w.\-]", "_", proc)) if proc else ""
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="asperf_{sid}{suffix}.csv"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_body(body, "text/csv; charset=utf-8", extra={
+                "Content-Disposition": f'attachment; filename="asperf_{sid}{suffix}.csv"'})
             return
         if p == "/api/thresholds":
             return self._json({"thresholds": DEFAULT_THRESHOLDS})
         if p == "/api/compare":
-            da = self._get_data(q.get("a", [""])[0])
-            db = self._get_data(q.get("b", [""])[0])
-            if not da or not db:
+            a, b = q.get("a", [""])[0], q.get("b", [""])[0]
+            key = self._cache_key("cmp", a, b, self._data_version(a), self._data_version(b))
+
+            def calc():
+                da, db = self._get_data(a), self._get_data(b)
+                return compare(da, db) if da and db else None
+
+            res = self._cached_result(key, calc)
+            if res is None:
                 return self._json({"error": "session not found"}, 404)
-            return self._json(compare(da, db))
+            return self._json(res)
         if p == "/api/export":
             sid = q.get("id", [""])[0]
             data = self._get_data(sid)
@@ -1434,19 +1724,38 @@ class Handler(BaseHTTPRequestHandler):
             body = html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Disposition", f'attachment; filename="asperf_report_{sid}.html"')
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_body(body, "text/html; charset=utf-8", extra={
+                "Content-Disposition": f'attachment; filename="asperf_report_{sid}.html"'})
             return
         self._json({"error": "not found"}, 404)
 
     def _get_data(self, sid):
+        """只读消费:直接复用样本列表引用,避免每次请求全量浅拷贝。"""
         with SESSIONS_LOCK:
             s = SESSIONS.get(sid)
         if s:
-            return {"meta": s.to_meta(), "samples": list(s.samples)}
+            return {"meta": s.to_meta(), "samples": s.samples}
         return load_archived(sid)
+
+    @staticmethod
+    def _cache_key(kind, *parts):
+        return (kind,) + parts
+
+    def _cached_result(self, key, fn):
+        hit = _lru_get(_RESULT_CACHE, key)
+        if hit is not None:
+            return hit[1]
+        val = fn()
+        _lru_put(_RESULT_CACHE, key, (None, val), _MAX_RESULT)
+        return val
+
+    def _data_version(self, sid):
+        """归档用 mtime+size;运行中会话用样本数,保证结果缓存不会读到旧统计。"""
+        with SESSIONS_LOCK:
+            s = SESSIONS.get(sid)
+        if s:
+            return "live%d" % len(s.samples)
+        return _file_tag(os.path.join(DATA_DIR, f"{sid}.json")) or "none"
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -1500,6 +1809,7 @@ class Handler(BaseHTTPRequestHandler):
             path = os.path.join(DATA_DIR, f"{sid}.json")
             if re.match(r"^[\w]+$", sid) and os.path.isfile(path):
                 os.remove(path)
+            invalidate_session_cache(sid)
             return self._json({"ok": True})
         self._json({"error": "not found"}, 404)
 

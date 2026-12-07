@@ -132,16 +132,71 @@ tools/perf/
 
 会话结束即落盘 JSON,重启服务后历史仍可查。删除会话会同时删掉归档文件。
 
+## 性能优化(v3)
+
+### 采集开销:四路错峰降频 + 值沿用
+
+单次采样把整机与进程指标合并成**一条 adb shell**(分段标记 `===ASPERF_*===`),再按开销对昂贵子项错峰采集:
+
+| 子项 | 常量 | 周期 | 单轮实测耗时 | 说明 |
+| --- | --- | --- | --- | --- |
+| `/proc/<pid>/fd` 计数 | `FD_EVERY` | 5 | ~0.45s | 目录项遍历,fork 最多 |
+| `dumpsys meminfo <pkg>` | `PKGMEM_EVERY` | 3 | ~0.34s | binder 往返 |
+| `/proc/<pid>/status` | `STATUS_EVERY` | 4 | ~0.29s | per-pid grep |
+| `ps -A`(进程树) | `SELF_EVERY` | 7 | ~0.12s | 约 36KB 输出,拓扑变化慢 |
+
+四个周期互质错峰,避免同一轮同时命中多个昂贵项。**非采样轮沿用上一次的值**,因此曲线不会出现空洞(实测 pkgmem / VmSwap / RSS 均为 N/N 全非空)。
+另外把 `cat stat` 与 `cat io` 合并为一次调用,省掉一半 fork。
+
+端到端效果(target interval = 1s,真机 Android 10):
+
+```
+实际采样间隔均值  3.06s → 2.31s(fd)→ 2.08s(pkgmem)→ 1.88s(status)→ 1.91s(含进程树剔除)
+最快一轮 1.45s,相对最初约 -38%
+```
+
+### 传输与计算
+
+- **gzip**:响应 >1KB 且客户端支持时压缩。`/api/session` 全量 **967768B → 111263B(-88.5%)**;`app.js` **44018B → 15010B(-66%)**。
+- **ETag / 304**:静态资源用 `mtime-size` 生成 ETag,命中 `If-None-Match` 直接返回 **304 / 0 字节**。
+- **四级 LRU 缓存**:静态资源、归档原文、会话 meta、统计结果。结果缓存键包含数据版本(运行中用样本数、归档用 mtime+size),不会读到旧统计。`/api/summary` **19.7ms → 1.6ms**,`/api/trend` 约 2×。
+- **增量协议**:`/api/session?since=&asince=` 只回传新样本与新告警;meta 提供轻量形态。
+- **原子落盘**:归档先写 `.tmp` 再 `os.replace`,避免半截 JSON。
+
+### 前端渲染
+
+- Canvas 尺寸**单向流动**(只读父容器宽度),配合 `minmax(0,1fr)` + `min-width:0`,根治图表无限延伸。
+- 有界时间窗口 + 最多 240 点抽稀 + 3600 样本环形上限,长跑不泄漏。
+- 进程表**行级 diff**(11 列逐格比较后才写 DOM)、事件委托、输入 debounce、sparkline 签名跳绘。
+- 渲染调度三重保险:`requestAnimationFrame` + `document.hidden` 时同步渲染 + **250ms 兜底定时器**。修复了"切后台再回来界面永久冻结"(rAF 被暂停导致 pending 标志无法复位)的真实缺陷。
+
+### 采集自身进程剔除
+
+adb 链路上的 `adbd` 及其后代(`sh -c`、`top`、`process-tracker` 等)与被测应用同处 shell SELinux 上下文,**它们的 `/proc/<pid>/fd`、`io` 恰好可读**。若混入 Top 榜,会让"本设备 fd/io 不可用"的判定失效,并污染 CPU/内存排名。
+
+做法:采集 `ps -A -o PID,PPID,ARGS` 构建完整进程树,以 `adbd` / `process-tracker` / 当前 shell 为根向下展开 4 层,得到 `_shell_pids` 并从进程列表中剔除(**不能用 grep 预过滤,否则中间 `sh -c` 层丢失会导致展开断链**)。
+
+## UI
+
+- 设计令牌 + **亮/暗双主题**(head 内联预置脚本,零闪烁;切换后图表与 sparkline 全量重绘)。
+- 8 张指标卡带 **sparkline** 与**分级色条**(正常 / warn / bad,FPS 采用"越低越差"判定)。
+- 第 8 卡显示**采样健康度**:「实际间隔 X s · 目标 Y s」。
+- Toast / 原生风格确认框 / 空态 / 骨架屏 / 粘性表头 / `prefers-reduced-motion`。
+- 快捷键:`S` 开始或停止、`1`/`2`/`3` 切页签、`T` 切主题、`/` 聚焦进程过滤、`Esc` 关闭弹层(输入态与修饰键自动让路)。
+
 ## 已知限制
 
 - 无 root 时 `ls /proc/<pid>/fd` 可能被 SELinux 拒绝,`fd_count` 会退化为 0;非本人进程同理。
 - 部分机型 `scaling_cur_freq` 不可读,频率曲线为空。
 - 不同 Android 版本 `top` 列名与 `dumpsys meminfo` 表头存在差异,已做回退解析(`top -b -n 1`),但极端定制 ROM 仍可能缺字段。
 - `gfxinfo` 只对前台有渲染的包有效,后台应用无帧数据。
+- `/proc/<pid>/io` 同样受 SELinux 限制,shell 用户无法读取其他进程的 IO 计数。
 - 所有缺失字段在统计与报告层均按 `None` 处理(曲线断线而非补 0),不会污染均值。
+- **读不到 ≠ 没负载**:`detect_unavailable()` 对 thermal / psi / freq / fd / proc_io / gfx / pkg_mem / samples 八类做结构化判定,输出 `{key,label,reason}`,在摘要、离线报告与前端「本设备不可用指标」折叠区三处显式说明原因。
 
 ## 质量验证
 
-已用覆盖全部 v2 字段的 mock 会话做过端到端回归,**32 项断言全部通过**,覆盖:
-会话列表 / 阈值 / 摘要字段完整性 / 区间切片 / 进程趋势 / CSV 列数与 BOM / 离线报告 SVG 与告警 / 双次对比 Δ / 静态资源。
+- v2 阶段用覆盖全部字段的 mock 会话做过端到端回归,**32 项断言全部通过**(会话列表 / 阈值 / 摘要完整性 / 区间切片 / 进程趋势 / CSV 列数与 BOM / 离线报告 SVG 与告警 / 双次对比 Δ / 静态资源)。
+- v3 阶段改为**真机 + headless 行为级验证**:Chrome headless 加载真实页面并执行断言脚本,核对主题切换、页签与快捷键、输入态守卫、sparkline 尺寸自适应、卡片分级与阈值回落、Toast 层级、粘性表头、进程表行列数等 30 余项;并用 `curl -w` 量化 gzip / ETag / 缓存收益。
+- 真机长跑(Android 10 / 8 核)81 样本正常收尾,`error` 为空,自身进程零泄漏,降频字段全非空。
 真机场景建议首次使用时抽验一次 `top` 列名与 thermal 单位。

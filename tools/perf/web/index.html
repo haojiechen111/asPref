@@ -5,6 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ASPerf · Android 性能测试台</title>
 <link rel="stylesheet" href="/static/style.css">
+<script>
+/* 主题首屏预置:在 CSS 生效后、页面绘制前落定,避免亮/暗闪烁 */
+(function () {
+  try {
+    var t = localStorage.getItem("asperf.theme");
+    if (!t) t = (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
+    document.documentElement.dataset.theme = t;
+  } catch (e) { document.documentElement.dataset.theme = "dark"; }
+})();
+</script>
 </head>
 <body>
 <header>
@@ -13,6 +23,7 @@
     <select id="deviceSel"></select>
     <button id="refreshDev" class="ghost">刷新设备</button>
     <span id="devInfo" class="muted"></span>
+    <button id="themeBtn" class="ghost icon" title="切换主题(T)">◐</button>
   </div>
 </header>
 
@@ -44,14 +55,14 @@
   </div>
 
   <div class="cards" id="liveCards">
-    <div class="card"><div class="k">整机 CPU</div><div class="v" id="cCpu">-</div></div>
-    <div class="card"><div class="k">内存占用</div><div class="v" id="cMem">-</div></div>
-    <div class="card"><div class="k">最高温度</div><div class="v" id="cTemp">-</div></div>
-    <div class="card"><div class="k">估算 FPS</div><div class="v" id="cFps">-</div></div>
-    <div class="card"><div class="k">周期卡顿率</div><div class="v" id="cJank">-</div></div>
-    <div class="card"><div class="k">应用 PSS</div><div class="v" id="cPss">-</div></div>
-    <div class="card"><div class="k">CPU 压力 avg10</div><div class="v" id="cPsi">-</div></div>
-    <div class="card"><div class="k">样本数 / 时长</div><div class="v" id="cN">0</div></div>
+    <div class="card" id="kCpu"><div class="k">整机 CPU</div><div class="v" id="cCpu">-</div><canvas class="spark" id="sCpu" height="22"></canvas></div>
+    <div class="card" id="kMem"><div class="k">内存占用</div><div class="v" id="cMem">-</div><canvas class="spark" id="sMem" height="22"></canvas></div>
+    <div class="card" id="kTemp"><div class="k">最高温度</div><div class="v" id="cTemp">-</div><canvas class="spark" id="sTemp" height="22"></canvas></div>
+    <div class="card" id="kFps"><div class="k">估算 FPS</div><div class="v" id="cFps">-</div><canvas class="spark" id="sFps" height="22"></canvas></div>
+    <div class="card" id="kJank"><div class="k">周期卡顿率</div><div class="v" id="cJank">-</div><canvas class="spark" id="sJank" height="22"></canvas></div>
+    <div class="card" id="kPss"><div class="k">应用 PSS</div><div class="v" id="cPss">-</div><canvas class="spark" id="sPss" height="22"></canvas></div>
+    <div class="card" id="kPsi"><div class="k">CPU 压力 avg10</div><div class="v" id="cPsi">-</div><canvas class="spark" id="sPsi" height="22"></canvas></div>
+    <div class="card"><div class="k">样本数 / 时长</div><div class="v" id="cN">0</div><div class="muted" id="cRate" style="margin-top:6px">等待采集</div></div>
   </div>
 
   <div class="panel row-between">
@@ -100,11 +111,13 @@
         </select>
       </div>
     </div>
+    <div class="table-wrap">
     <table id="procTable">
       <thead><tr><th>PID</th><th>进程</th><th>CPU%(单核)</th><th>整机CPU%</th><th>RSS(MB)</th>
         <th>线程</th><th>FD</th><th>主缺页/s</th><th>读KB/s</th><th>写KB/s</th><th>状态</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
     <div class="muted" style="margin-top:6px">点击任意行可查看该进程的历史趋势下钻。</div>
   </div>
 
@@ -124,10 +137,12 @@
 <section id="tab-history" class="tabpage">
   <div class="panel">
     <div class="row-between"><h4>会话列表</h4><button id="refreshSessions" class="ghost">刷新</button></div>
+    <div class="table-wrap" style="max-height:340px">
     <table id="sessTable">
       <thead><tr><th>ID</th><th>标签</th><th>设备</th><th>包名</th><th>间隔</th><th>样本</th><th>状态</th><th>开始时间</th><th>操作</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
   </div>
   <div class="panel" id="summaryPanel" style="display:none">
     <div class="row-between">
@@ -148,11 +163,13 @@
       <tbody></tbody>
     </table>
     <h4 style="margin-top:14px">进程资源排行(按 CPU 均值)</h4>
+    <div class="table-wrap">
     <table id="sumProcTable">
       <thead><tr><th>进程</th><th>CPU均值%</th><th>CPU峰值%</th><th>整机CPU%</th><th>RSS均值MB</th>
         <th>RSS峰值MB</th><th>RSS增长MB</th><th>线程峰值</th><th>FD峰值</th><th>读KB/s</th><th>写KB/s</th><th>疑似重启</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
   </div>
 </section>
 
@@ -171,16 +188,21 @@
       <tbody></tbody>
     </table>
     <h4>进程变化排行(按 CPU 均值差绝对值)</h4>
+    <div class="table-wrap">
     <table id="cmpProcTable">
       <thead><tr><th>进程</th><th>ΔCPU均值%</th><th>ΔCPU峰值%</th><th>ΔRSS均值MB</th><th>ΔRSS峰值MB</th>
         <th>Δ线程峰值</th><th>ΔFD峰值</th><th>Δ写KB/s</th></tr></thead>
       <tbody></tbody>
     </table>
+    </div>
   </div>
 </section>
 
 <div id="tooltip" class="tooltip"></div>
-<footer class="muted">ASPerf · 本地服务 · 数据仅保存在 tools/perf/data/</footer>
+<footer class="muted">
+  <span>ASPerf · 本地服务 · 数据仅保存在 tools/perf/data/</span>
+  <span>快捷键 <kbd>S</kbd> 开始/停止 · <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换页签 · <kbd>T</kbd> 主题 · <kbd>/</kbd> 过滤进程 · <kbd>Esc</kbd> 关闭下钻</span>
+</footer>
 <script src="/static/app.js"></script>
 </body>
 </html>
