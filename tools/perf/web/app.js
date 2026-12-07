@@ -141,6 +141,7 @@ function drawChart(canvas, series, opts) {
   const dpr = window.devicePixelRatio || 1;
   const { w, h } = chartSize(canvas);
   const ctx = canvas.getContext("2d");
+  if (!ctx) return;
   // 图例先排版:按可用宽度自动换行,行数决定画布高度与顶部留白 —— 不再截断/重叠。
   const legend = layoutLegend(ctx, series, w);
   const hh = h + Math.max(0, legend.rows - 1) * 13;   // 多行图例时按需增高,不挤压绘图区
@@ -230,6 +231,8 @@ function drawSpark(canvas, values, color) {
   if (!canvas.dataset.h) canvas.dataset.h = String(h);
   const sig = w + "|" + h + "|" + sig0 + "|" + color;
   if (_sparkSig.get(canvas.id) === sig) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;                            // 拿不到上下文时不写签名,下次仍会重试
   _sparkSig.set(canvas.id, sig);
   const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
   if (canvas.width !== bw) canvas.width = bw;
@@ -564,10 +567,13 @@ function renderLive() {
   const winTxt = $("winInfo");
   if (winTxt) winTxt.textContent = `显示 ${view.length} 点 / ${winSec > 0 ? "最近 " + winSec + "s" : "全量"} · 累计 ${droppedBase + samples.length} 样本`;
 
+  // 绘图异常隔离:任一图表/微趋势出错都不得中断本帧后续渲染(进程排行、速率文案等)。
+  let paintErr = null;
+  const guard = (fn) => { try { fn(); } catch (e) { if (!paintErr) paintErr = e; } };
   // 隐藏的图直接跳过绘制:省掉 canvas 尺寸回写与全部路径计算
   const DC = (key, id, series, extra) => {
     if (!chartVisible(key)) return;
-    drawChart($(id), series, Object.assign({}, extra || {}, CO));
+    guard(() => drawChart($(id), series, Object.assign({}, extra || {}, CO)));
   };
   DC("cpu", "chCpu", [
     { name: "总占用", values: S((s) => (s.cpu_total || {}).total) },
@@ -620,13 +626,16 @@ function renderLive() {
   const lvJank = levelOf(g.delta_janky_pct, thVal("janky_avg_pct", 10));
   const lvPsi = levelOf((last.psi || {}).cpu_some_avg10, thVal("psi_cpu_some_avg10", 30));
   const col = (lv, i) => lv === "bad" ? cssVar("--red", "#ff5d5d") : lv === "warn" ? cssVar("--amber", "#fbbf24") : PALETTE[i % PALETTE.length];
-  drawSpark($("sCpu"), spCpu, col(lvCpu, 0)); setCardLevel("kCpu", lvCpu);
-  drawSpark($("sMem"), spMem, col(lvMem, 1)); setCardLevel("kMem", lvMem);
-  drawSpark($("sTemp"), spTemp, col(lvTemp, 2)); setCardLevel("kTemp", lvTemp);
-  drawSpark($("sFps"), spFps, col(lvFps, 3)); setCardLevel("kFps", lvFps);
-  drawSpark($("sJank"), spJank, col(lvJank, 4)); setCardLevel("kJank", lvJank);
-  drawSpark($("sPss"), spPss, col("", 5)); setCardLevel("kPss", "");
-  drawSpark($("sPsi"), spPsi, col(lvPsi, 6)); setCardLevel("kPsi", lvPsi);
+  const SP = (id, vals, color, cardId, lv) => guard(() => {
+    drawSpark($(id), vals, color); setCardLevel(cardId, lv);
+  });
+  SP("sCpu", spCpu, col(lvCpu, 0), "kCpu", lvCpu);
+  SP("sMem", spMem, col(lvMem, 1), "kMem", lvMem);
+  SP("sTemp", spTemp, col(lvTemp, 2), "kTemp", lvTemp);
+  SP("sFps", spFps, col(lvFps, 3), "kFps", lvFps);
+  SP("sJank", spJank, col(lvJank, 4), "kJank", lvJank);
+  SP("sPss", spPss, col("", 5), "kPss", "");
+  SP("sPsi", spPsi, col(lvPsi, 6), "kPsi", lvPsi);
 
   // ---- 采样速率/健康度文案 ----
   const rate = $("cRate");
@@ -637,8 +646,10 @@ function renderLive() {
     if (droppedBase > 0) txt += ` · 已滚动丢弃 ${droppedBase} 点`;
     rate.textContent = txt;
   }
-  renderProcTable();
+  guard(renderProcTable);
+  if (paintErr && !_paintWarned) { _paintWarned = true; console.error("[ASPerf] 绘图异常(已隔离,不影响数据展示)", paintErr); }
 }
+let _paintWarned = false;
 // CSS 变量读取按主题缓存:每帧 getComputedStyle 会强制样式重算,7 张卡片放大开销
 let _varTheme = null, _varCache = {};
 const cssVar = (name, fb) => {
