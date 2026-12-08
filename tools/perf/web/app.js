@@ -71,6 +71,16 @@ function fmtAxis(sec, spanSec) {
   return (spanSec != null && spanSec > 600) ? hm : hm + ":" + pad2(d.getSeconds());
 }
 
+// ---------------- 多选对比状态(前置声明) ----------------
+// switchTab / applyTheme / showSummary 都会读写这些状态,而它们的调用点可能早于
+// 各自功能区块的求值(如 init() 首屏调用 applyTheme)。若声明留在后面的区块里会触发
+// TDZ ReferenceError,故统一提到最前面。
+const DRILL_MAX = 8;              // 多选上限
+const drillSet = new Set();       // 实时页已勾选进程名(有序,决定配色与图例顺序)
+let drillBusy = false, drillSig = "", drillPending = false;
+const histSet = new Set();        // 历史页已勾选进程名
+let histBusy = false, histSig = "", histPending = false;
+
 // ---------------- Tab ----------------
 const TAB_ORDER = ["collect", "history", "compare"];
 function switchTab(name) {
@@ -82,8 +92,10 @@ function switchTab(name) {
   $("tab-" + name).classList.add("active");
   if (name === "history") loadSessions();
   if (name === "compare") fillCompareSelects();
-  // 切回采集页时补一次绘制:隐藏期间容器宽度为 0,画布尺寸需要重新测量
-  if (name === "collect") scheduleRender();
+  // 切回任一页时补一次绘制:隐藏期间容器宽度为 0,画布尺寸需要重新测量。
+  // 历史页的多进程对比图同样需要按新宽度重绘,否则回到该页会看到尺寸错位的旧图。
+  if (name === "collect") { scheduleRender(); if (drillSet.size) { drillSig = ""; refreshDrill(); } }
+  if (name === "history" && histSet.size) { histSig = ""; refreshHistDrill(); }
 }
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
@@ -98,6 +110,9 @@ function applyTheme(t, persist) {
   // sparkline 的颜色已烘焙进像素,必须清签名缓存强制重绘。
   _sparkSig.clear();
   scheduleRender();
+  // 多进程对比图的网格/坐标轴颜色同样已烘焙进像素,主题切换后必须强制重绘
+  if (drillSet.size) { drillSig = ""; refreshDrill(); }
+  if (histSet.size) { histSig = ""; refreshHistDrill(); }
 }
 function toggleTheme() {
   applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light", true);
@@ -232,6 +247,14 @@ function drawChart(canvas, series, opts) {
     ctx.fillStyle = TH.tick;
     ctx.fillText("+" + legend.more, w - padR - ctx.measureText("+" + legend.more).width, legend.lastY);
   }
+  // 空数据占位:居中提示,而不是留一张只有网格的图让人误以为「没画出来」
+  if (opts.empty || !n) {
+    ctx.fillStyle = TH.tick;
+    ctx.font = "11px system-ui";
+    const msg = opts.empty || "暂无数据";
+    const mw = ctx.measureText(msg).width;
+    ctx.fillText(msg, Math.max(padL, padL + (iw - mw) / 2), padT + ih / 2);
+  }
   chartState.set(canvas.id, {
     series, n, padL, padT, iw, ih, xs, ys, unit: opts.unit || "",
     times, tStart, tSpan, offset: opts.offset || 0, wall0,
@@ -310,7 +333,8 @@ const tip = $("tooltip");
 document.querySelectorAll("canvas:not(.spark)").forEach((cv) => {
   cv.addEventListener("mousemove", (e) => {
     const st = chartState.get(cv.id);
-    if (!st || !st.n) { tip.style.display = "none"; return; }
+    // 空图/占位图(n=0)不弹 tooltip;times 与 series 长度不一致时同样放弃,避免读到 undefined
+    if (!st || !st.n || !st.series.length) { tip.style.display = "none"; return; }
     const rect = cv.getBoundingClientRect();
     const x = e.clientX - rect.left;
     let idx;
@@ -328,7 +352,10 @@ document.querySelectorAll("canvas:not(.spark)").forEach((cv) => {
     const rows = st.series.map((s, si) => {
       const v = s.values[idx];
       const c = s.color || PALETTE[si % PALETTE.length];
-      return `<div><span style="color:${c}">■</span> ${esc(s.name)}: <b>${fmt(v, 2)}</b>${esc(st.unit)}</div>`;
+      // 多进程对比时某进程在该时刻可能缺点(填 null),显式标注「无采样」而不是显示 "-" 让人误判为 0
+      const val = v == null ? '<span class="muted">无采样</span>' : `<b>${fmt(v, 2)}</b>${esc(st.unit)}`;
+      const nm = s.full || s.name;
+      return `<div title="${esc(nm)}"><span style="color:${c}">■</span> ${esc(nm)}: ${val}</div>`;
     }).join("");
     // tooltip 头部给真实时间(带日期),相对秒数作为辅助信息保留
     const head = st.times
@@ -497,6 +524,8 @@ $("startBtn").addEventListener("click", async () => {
   }
   sid = r.id; samples = []; since = 0; meta = null;
   droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts();
+  // 新会话的进程集合与旧会话无关:必须清掉多选,否则会用旧进程名去查新会话(空图)
+  closeDrill();
   $("alertList").innerHTML = '<div class="muted">暂无告警</div>';
   $("startBtn").disabled = true; $("stopBtn").disabled = false;
   $("runState").textContent = "采集中 " + sid;
@@ -706,9 +735,7 @@ $("alertClear").addEventListener("click", () => {
 
 // ---------------- 进程排行 + 下钻 ----------------
 const PROC_SORT_KEY = { cpu: "cpu_norm", rss: "rss_kb", threads: "threads", fd_count: "fd_count", read_kbps: "read_kbps", write_kbps: "write_kbps" };
-// 多选对比:drillSet 保存已勾选的进程名(有序,决定配色与图例顺序),上限 8 个。
-const DRILL_MAX = 8;
-const drillSet = new Set();
+// drillSet / DRILL_MAX 已在文件顶部前置声明
 const PROC_COLS = [
   () => "",                       // 第 0 列是复选框,由 innerHTML 单独维护
   (p) => String(p.pid),
@@ -790,7 +817,12 @@ $("chartPick").addEventListener("change", (e) => {
 });
 $("chartAll").addEventListener("click", () => setChartPick(CHART_KEYS));
 $("chartMin").addEventListener("click", () => setChartPick(CHART_DEFAULT));
-window.addEventListener("resize", debounce(scheduleRender, 120));
+// 窗口尺寸变化时,除实时主图外,多进程对比图也必须按新宽度重绘(画布像素已烘焙旧尺寸)
+window.addEventListener("resize", debounce(() => {
+  scheduleRender();
+  if (drillSet.size) { drillSig = ""; refreshDrill(); }
+  if (histSet.size && $("histDrillPanel").style.display !== "none") { histSig = ""; refreshHistDrill(); }
+}, 120));
 // 回到前台立即补一次数据与渲染(后台期间已暂停轮询)
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
@@ -821,10 +853,22 @@ function buildTrendSeries(trends, key) {
       const i = idx.get(p.ts);
       if (i != null && p[key] != null) vals[i] = p[key];
     });
-    return { name: procLabel(t.name), values: vals, color: PALETTE[ti % PALETTE.length] };
+    // full 保留完整进程名:图例受宽度限制可截断,但 tooltip 必须能看清到底是哪个进程
+    return { name: procLabel(t.name), full: t.name, values: vals, color: PALETTE[ti % PALETTE.length] };
   });
   return { times, series };
 }
+
+// 六张单指标对比图的画布/字段映射(实时与历史各一套),集中定义避免多处重复漂移
+const DRILL_SPECS = [
+  { canvasId: "dCpu", key: "cpu", unit: "%" },
+  { canvasId: "dRss", key: "rss_mb", unit: "MB" },
+  { canvasId: "dThr", key: "threads" },
+  { canvasId: "dFd", key: "fd_count" },
+  { canvasId: "dRead", key: "read_kbps", unit: "KB/s" },
+  { canvasId: "dWrite", key: "write_kbps", unit: "KB/s" },
+];
+const HIST_SPECS = DRILL_SPECS.map((s) => ({ ...s, canvasId: "h" + s.canvasId.slice(1) }));
 
 // 把若干进程趋势画到一组画布上;specs = [{canvasId, key, unit}]
 function paintTrends(trends, specs, base) {
@@ -833,7 +877,13 @@ function paintTrends(trends, specs, base) {
     const cv = $(sp.canvasId);
     if (!cv) return;
     const built = buildTrendSeries(trends, sp.key);
-    if (!built) { drawChart(cv, [], {}); return; }
+    // 该指标在本机不可用(如 SELinux 禁读 /proc/<pid>/io)或所选进程无点时,
+    // 明确给出占位文案,避免用户把「只有网格的空图」误判为功能失效。
+    const hasVal = built && built.series.some((s) => s.values.some((v) => v != null));
+    if (!hasVal) {
+      drawChart(cv, [], { empty: trends.length ? "该指标在本设备不可用或无采样" : "所选进程无采样点" });
+      return;
+    }
     const rel = built.times.map((t) => t - b);
     drawChart(cv, built.series, {
       unit: sp.unit || "", times: rel, t0: rel[0], winEnd: rel[rel.length - 1], wall0: b,
@@ -876,12 +926,14 @@ function syncDrillHead() {
 }
 function closeDrill() {
   $("drillPanel").style.display = "none";
-  drillSet.clear(); drillSig = "";
+  drillSet.clear(); drillSig = ""; drillPending = false;
   renderProcTable();
 }
-let drillBusy = false, drillSig = "";
+// 竞态防护:请求在途时再次勾选进程,不能直接丢弃 —— 记 pending,由本次请求结束后补跑一次。
+// 否则「快速连点两个进程」会出现第二个进程永远不画、且因无新样本而永不重试的空白/缺线。
 async function refreshDrill() {
-  if (!drillSet.size || !sid || drillBusy || document.hidden) return;
+  if (!drillSet.size || !sid || document.hidden) return;
+  if (drillBusy) { drillPending = true; return; }
   const names = [...drillSet];
   // 选择集合与样本数都未变化则跳过重绘(服务端 trend 已带缓存)
   const sig = names.join(",") + "|" + (droppedBase + samples.length);
@@ -889,21 +941,21 @@ async function refreshDrill() {
   drillBusy = true;
   try {
     const r = await api(`/api/trend?id=${encodeURIComponent(sid)}&name=${encodeURIComponent(names.join(","))}`);
-    if (r.error) return;
+    // 请求期间用户已取消全部勾选/关闭面板:结果作废,不再绘制到隐藏面板上
+    if (!drillSet.size) return;
+    if (r.error) { toast("趋势获取失败:" + r.error, "error"); return; }
+    // 请求期间选择集又变了:本次结果已过期,不写签名,交给 pending 补跑
+    if ([...drillSet].join(",") !== names.join(",")) { drillPending = true; return; }
     drillSig = sig;
     const trends = (r.trends || (r.points ? [{ name: r.name, points: r.points }] : []))
       .filter((t) => (t.points || []).length);
     const base = sessionT0 != null ? sessionT0
       : (samples.length ? samples[0].ts : ((trends[0] || {}).points || [{}])[0].ts || 0);
-    paintTrends(trends, [
-      { canvasId: "dCpu", key: "cpu", unit: "%" },
-      { canvasId: "dRss", key: "rss_mb", unit: "MB" },
-      { canvasId: "dThr", key: "threads" },
-      { canvasId: "dFd", key: "fd_count" },
-      { canvasId: "dRead", key: "read_kbps", unit: "KB/s" },
-      { canvasId: "dWrite", key: "write_kbps", unit: "KB/s" },
-    ], base);
-  } finally { drillBusy = false; }
+    paintTrends(trends, DRILL_SPECS, base);
+  } finally {
+    drillBusy = false;
+    if (drillPending) { drillPending = false; setTimeout(refreshDrill, 0); }
+  }
 }
 $("drillClear").addEventListener("click", closeDrill);
 $("drillClose").addEventListener("click", closeDrill);
@@ -982,7 +1034,8 @@ async function delSession(id) {
   if (!(await confirmDialog("确定删除会话 " + id + "?归档数据将一并移除,不可恢复。", "删除"))) return;
   const r = await post("/api/delete", { id });
   if (r.error) { toast("删除失败:" + r.error, "error"); return; }
-  if (curSumId === id) { $("summaryPanel").style.display = "none"; curSumId = null; }
+  // 删掉的正是当前查看的会话:必须一并清掉多选与签名,否则面板里还挂着已不存在的数据
+  if (curSumId === id) { closeHistDrill(); $("summaryPanel").style.display = "none"; curSumId = null; }
   toast("已删除 " + id, "ok");
   loadSessions();
 }
@@ -997,6 +1050,10 @@ function rangeParams() {
 
 async function showSummary(id) {
   curSumId = id;
+  // 切换会话时立即清空上一次的多选状态与签名:否则请求失败提前 return 会残留旧选择,
+  // 新会话下 sig 命中导致跳过绘制(空白图)。清理必须在任何 await / 早退之前完成。
+  histSet.clear(); histSig = ""; histPending = false;
+  $("histDrillPanel").style.display = "none";
   document.querySelector('.tab[data-tab="history"]').click();
   const q = rangeParams();
   $("summaryPanel").style.display = "block";
@@ -1027,8 +1084,7 @@ async function showSummary(id) {
 
 // ---------------- 历史进程表:搜索 + 排序 + 多选曲线 ----------------
 let sumProcs = [];
-const histSet = new Set();
-let histBusy = false, histSig = "";
+// histSet / histBusy / histSig / histPending 已在文件顶部前置声明
 const SUM_PROC_COLS = [
   () => "",                       // 复选框列
   (p) => p.name || "",
@@ -1054,6 +1110,7 @@ function renderSumProcTable() {
   const tb = $("sumProcTable").querySelector("tbody");
   if (!rows.length) {
     tb.innerHTML = `<tr><td colspan="13" class="muted empty">${sumProcs.length ? "无匹配进程" : "无进程数据"}</td></tr>`;
+    tb.dataset.empty = "1";   // 必须置位,否则下次有数据时占位行不会被清掉,首行错位
     return;
   }
   // 行级 diff:与实时表一致,避免大列表反复重建 DOM
@@ -1115,11 +1172,12 @@ function syncHistHead() {
 }
 function closeHistDrill() {
   $("histDrillPanel").style.display = "none";
-  histSet.clear(); histSig = "";
+  histSet.clear(); histSig = ""; histPending = false;
   renderSumProcTable();
 }
 async function refreshHistDrill() {
-  if (!histSet.size || !curSumId || histBusy) return;
+  if (!histSet.size || !curSumId) return;
+  if (histBusy) { histPending = true; return; }   // 同实时侧:在途时记 pending,结束后补跑
   const names = [...histSet];
   const q = rangeParams();
   const sig = curSumId + "|" + names.join(",") + "|" + q;
@@ -1127,22 +1185,26 @@ async function refreshHistDrill() {
   histBusy = true;
   try {
     const r = await api(`/api/trend?id=${encodeURIComponent(curSumId)}&name=${encodeURIComponent(names.join(","))}${q}`);
+    // 面板已被关闭 / 会话已切换:结果作废,避免把旧数据画到新会话的隐藏面板上
+    if (!histSet.size) return;
     if (r.error) { toast("趋势获取失败:" + r.error, "error"); return; }
+    if ([...histSet].join(",") !== names.join(",") || curSumId !== sig.split("|")[0]) { histPending = true; return; }
     histSig = sig;
     const trends = (r.trends || (r.points ? [{ name: r.name, points: r.points }] : []))
       .filter((t) => (t.points || []).length);
-    if (!trends.length) { toast("所选进程在该区间内无采样点", "warn"); return; }
+    if (!trends.length) {
+      // 不能只弹 toast 就返回:面板里会残留上一个进程的曲线,造成「选了 A 却显示 B」
+      HIST_SPECS.forEach((sp) => { const cv = $(sp.canvasId); if (cv) drawChart(cv, [], { empty: "所选进程在该区间内无采样点" }); });
+      toast("所选进程在该区间内无采样点", "warn");
+      return;
+    }
     const first = trends.map((t) => t.points[0].ts).filter((v) => v != null);
     const base = first.length ? Math.min(...first) : 0;
-    paintTrends(trends, [
-      { canvasId: "hCpu", key: "cpu", unit: "%" },
-      { canvasId: "hRss", key: "rss_mb", unit: "MB" },
-      { canvasId: "hThr", key: "threads" },
-      { canvasId: "hFd", key: "fd_count" },
-      { canvasId: "hRead", key: "read_kbps", unit: "KB/s" },
-      { canvasId: "hWrite", key: "write_kbps", unit: "KB/s" },
-    ], base);
-  } finally { histBusy = false; }
+    paintTrends(trends, HIST_SPECS, base);
+  } finally {
+    histBusy = false;
+    if (histPending) { histPending = false; setTimeout(refreshHistDrill, 0); }
+  }
 }
 $("histDrillClear").addEventListener("click", closeHistDrill);
 $("histDrillClose").addEventListener("click", closeHistDrill);
@@ -1222,7 +1284,7 @@ $("cmpBtn").addEventListener("click", async () => {
     const run = arr.find((s) => s.status === "running");
     if (run) {
       sid = run.id; samples = []; since = 0; meta = null;
-      droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts();
+      droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts(); closeDrill();
       $("startBtn").disabled = true; $("stopBtn").disabled = false;
       $("runState").textContent = "已接管运行中的采集 " + sid;
       clearInterval(pollTimer);
