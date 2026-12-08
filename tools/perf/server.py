@@ -461,8 +461,39 @@ PROC_HDR_RE = re.compile(r"^===P:(\d+)===$")
 _PROC_IO_LINE_RE = re.compile(r"^(rchar|wchar|syscr|syscw|read_bytes|write_bytes|cancelled_write_bytes):\s*\d+$")
 
 
-PAGE_KB = 4          # Android/Linux 常见页大小 4KB(rss 字段单位为页)
-USER_HZ = 100.0      # /proc/<pid>/stat 中 utime/stime 的时钟节拍
+PAGE_KB = 4          # Android/Linux 常见页大小 4KB(rss 字段单位为页),按设备探测后覆盖
+USER_HZ = 100.0      # /proc/<pid>/stat 中 utime/stime 的时钟节拍,按设备探测后覆盖
+
+# 页大小/时钟节拍并非所有内核都是 4KB/100Hz(部分 ARM64 内核用 16KB 页、CONFIG_HZ=250),
+# 硬编码会让 RSS 与 cpu_proc 出现成倍偏差。启动时 getconf 探测一次并按 serial 缓存。
+_DEV_CONST_CACHE = {}
+
+
+def device_constants(serial):
+    """返回该设备的 (page_kb, user_hz);探测失败回退到通用默认值。"""
+    if serial in _DEV_CONST_CACHE:
+        return _DEV_CONST_CACHE[serial]
+    page_kb, hz = PAGE_KB, USER_HZ
+    out = adb_shell(serial, "getconf PAGESIZE 2>/dev/null; echo '|'; "
+                            "getconf CLK_TCK 2>/dev/null", timeout=10)
+    parts = [x.strip() for x in out.split("|")]
+    if len(parts) >= 2:
+        try:
+            v = int(parts[0])
+            if 1024 <= v <= 1 << 20 and v % 1024 == 0:
+                page_kb = v // 1024
+        except ValueError:
+            pass
+        try:
+            v = int(parts[1])
+            if 10 <= v <= 10000:
+                hz = float(v)
+        except ValueError:
+            pass
+    _DEV_CONST_CACHE[serial] = (page_kb, hz)
+    return page_kb, hz
+
+
 FD_EVERY = 5         # fd 数量每 N 个样本实采一次(遍历目录项开销大,趋势为分钟级)
 PKGMEM_EVERY = 3     # dumpsys meminfo 每 N 个样本实采一次(binder 往返 ~0.34s)
 STATUS_EVERY = 4     # /proc/<pid>/status 每 N 个样本实采一次(per-pid grep ~0.29s)
@@ -608,7 +639,14 @@ def build_proc_cmd(pids, with_fd=True, with_status=True):
     if not pids:
         return ""
     parts = []
-    for pid in pids:
+    for raw_pid in pids:
+        # pid 会被直接拼进 shell 命令,必须强制转成整数,杜绝注入/畸形路径
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
         seg = (
             f"echo '===P:{pid}==='; cat /proc/{pid}/stat /proc/{pid}/io 2>/dev/null; "
         )
@@ -635,6 +673,35 @@ DEFAULT_THRESHOLDS = {
     "psi_cpu_some_avg10": 30.0,  # CPU 压力
     "psi_io_full_avg10": 20.0,   # IO 阻塞压力
 }
+
+# 阈值中文标签的唯一来源:后端下发给前端(/api/thresholds),避免前后端各维护一份。
+THRESHOLD_LABELS = {
+    "cpu_avg": "整机CPU均值 %",
+    "cpu_peak": "整机CPU峰值 %",
+    "mem_used_peak_pct": "内存占用峰值 %",
+    "temp_peak": "最高温度 °C",
+    "fps_min": "最低 FPS",
+    "janky_avg_pct": "平均卡顿率 %",
+    "proc_cpu_avg": "进程CPU均值 %(单核)",
+    "proc_rss_peak_mb": "进程RSS峰值 MB",
+    "psi_cpu_some_avg10": "CPU压力 avg10",
+    "psi_io_full_avg10": "IO阻塞 avg10",
+}
+
+# ---- 内存/磁盘治理参数(可用环境变量覆盖) ----
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+MAX_LIVE_SAMPLES = _env_int("ASPERF_MAX_SAMPLES", 7200)   # 单会话内存中最多保留的样本数
+SESSION_IDLE_TTL = _env_int("ASPERF_SESSION_TTL", 3600)   # 已结束会话在内存中的空闲存活秒数
+MAX_SESSIONS_MEM = _env_int("ASPERF_MAX_SESSIONS", 8)     # 内存中最多驻留的已结束会话数
+ARCHIVE_CACHE_MB = _env_int("ASPERF_ARCHIVE_CACHE_MB", 96)  # 归档全量缓存字节上限(MB)
+DATA_KEEP_DAYS = _env_int("ASPERF_DATA_KEEP_DAYS", 30)    # 归档保留天数,0 = 不清理
+DATA_KEEP_MAX = _env_int("ASPERF_DATA_KEEP_MAX", 200)     # 归档最多保留份数,0 = 不限
 
 
 class Session:
@@ -676,6 +743,20 @@ class Session:
         self._last_pkgmem = None   # 最近一次 dumpsys meminfo 结果(低频采样时沿用)
         self._last_swap = {}       # pid -> 最近一次 VmSwap(status 低频采样时沿用)
         self._shell_pids = set()   # adbd 及其子进程(采集自身),用于剔除与权限判定
+        self.page_kb, self.user_hz = PAGE_KB, USER_HZ   # _run 启动时按设备探测覆盖
+        self.overruns = 0          # 单轮采集耗时超过 interval 的次数(采样被拖慢)
+        self.last_cost_ms = 0      # 最近一轮采集耗时,供前端自适应轮询参考
+        self.dropped = 0           # 因内存上限被丢弃的样本数(仅内存,归档同样受限)
+        self._last_touch = time.time()   # 最近一次被读取的时间,用于空闲淘汰
+
+    def touch(self):
+        self._last_touch = time.time()
+
+    def next_poll_ms(self):
+        """建议的前端轮询间隔:跟随采样周期,并为本轮 adb 耗时留出余量。"""
+        base = self.interval * 1000
+        cost = self.last_cost_ms
+        return int(max(500, min(10000, max(base * 0.8, cost * 1.1))))
 
     def start(self):
         self._thread.start()
@@ -694,6 +775,8 @@ class Session:
                 "sample_count": len(self.samples), "ncpu": self.ncpu,
                 "deep": self.deep, "top_n": self.top_n,
                 "alert_count": len(self.alerts),
+                "overruns": self.overruns, "dropped": self.dropped,
+                "next_poll_ms": self.next_poll_ms(),
             }
         return {
             "id": self.id, "serial": self.serial, "interval": self.interval,
@@ -703,6 +786,8 @@ class Session:
             "sample_count": len(self.samples), "device_info": self.device_info,
             "ncpu": self.ncpu, "thresholds": self.thresholds,
             "deep": self.deep, "top_n": self.top_n,
+            "overruns": self.overruns, "dropped": self.dropped,
+            "page_kb": self.page_kb, "user_hz": self.user_hz,
             "alerts": self.alerts[-200:],
         }
 
@@ -771,6 +856,11 @@ class Session:
                 self.ncpu = int(fields[5])
             except ValueError:
                 self.ncpu = 0
+            # 页大小 / 时钟节拍按设备实测(16KB 页、CONFIG_HZ=250 等机型不能沿用默认值)
+            try:
+                self.page_kb, self.user_hz = device_constants(self.serial)
+            except Exception:
+                pass
             prev_stat, prev_cores = None, None
             prev_gfx = None
             fail_streak = 0
@@ -793,12 +883,20 @@ class Session:
                 if not self.ncpu:
                     self.ncpu = len(sample.get("cpu_cores") or [])
                 self.samples.append(sample)
+                if MAX_LIVE_SAMPLES > 0 and len(self.samples) > MAX_LIVE_SAMPLES:
+                    drop = len(self.samples) - MAX_LIVE_SAMPLES
+                    del self.samples[:drop]
+                    self.dropped += drop
                 self._check_alerts(sample)
                 # 墙钟判定采集时长,避免 adb 耗时导致实际时长偏长
                 if self.duration and (time.time() - self.started_at) >= self.duration:
                     break
-                wait = self.interval - (time.time() - t0)
-                if wait > 0 and self._stop.wait(wait):
+                cost_ms = int((time.time() - t0) * 1000)
+                self.last_cost_ms = cost_ms
+                if cost_ms > self.interval * 1000:
+                    self.overruns += 1   # 本轮已超时,不再空等,但仍留最小间隔避免打满 adb
+                wait = max(0.2, self.interval - cost_ms / 1000.0)
+                if self._stop.wait(wait):
                     break
             if self.status == "running":
                 self.status = "stopped"
@@ -960,7 +1058,8 @@ class Session:
                     self._last_swap[pid] = d["vm_swap_kb"]
                 elif pid in self._last_swap:
                     d["vm_swap_kb"] = self._last_swap[pid]
-        hz = USER_HZ
+        hz = self.user_hz
+        page_kb = self.page_kb
         for p in procs:
             d = detail.get(p["pid"])
             if not d:
@@ -971,7 +1070,7 @@ class Session:
                     and d["starttime"] != prev["starttime"]:
                 prev = None
             if d.get("rss_pages"):
-                p["rss_kb"] = max(p["rss_kb"], d["rss_pages"] * PAGE_KB)
+                p["rss_kb"] = max(p["rss_kb"], d["rss_pages"] * page_kb)
             for k in ("threads", "vm_swap_kb", "fd_count", "majflt", "minflt"):
                 val = d.get(k)
                 if val is not None:
@@ -1050,12 +1149,26 @@ def _lru_get(cache, key, tag=None):
         return hit
 
 
-def _lru_put(cache, key, value, cap):
+def _entry_bytes(entry):
+    """缓存条目约定为 (tag, payload[, nbytes]),缺省 nbytes 视为 0。"""
+    try:
+        return int(entry[2])
+    except (IndexError, TypeError, ValueError):
+        return 0
+
+
+def _lru_put(cache, key, value, cap, byte_cap=0):
+    """条数 + 字节双重限额淘汰;byte_cap=0 时退化为纯条数 LRU。"""
     with _CACHE_LOCK:
         cache[key] = value
         cache.move_to_end(key)
         while len(cache) > cap:
             cache.popitem(last=False)
+        if byte_cap > 0:
+            total = sum(_entry_bytes(v) for v in cache.values())
+            while total > byte_cap and len(cache) > 1:
+                _, ev = cache.popitem(last=False)
+                total -= _entry_bytes(ev)
 
 
 def _file_tag(path):
@@ -1080,7 +1193,12 @@ def load_archived(sid):
             data = json.load(f)
     except (OSError, ValueError):
         return None
-    _lru_put(_ARCHIVE_CACHE, sid, (tag, data), _MAX_ARCHIVE)
+    try:
+        nbytes = os.path.getsize(path)   # 以文件体积近似内存占用,避免额外序列化开销
+    except OSError:
+        nbytes = 0
+    _lru_put(_ARCHIVE_CACHE, sid, (tag, data, nbytes), _MAX_ARCHIVE,
+             byte_cap=ARCHIVE_CACHE_MB * 1024 * 1024)
     return data
 
 
@@ -1110,7 +1228,73 @@ def invalidate_session_cache(sid):
             _RESULT_CACHE.pop(k, None)
 
 
+def evict_idle_sessions(now=None):
+    """把长时间无人查看的已结束会话移出内存(磁盘归档保留),防止常驻进程无限膨胀。"""
+    now = now or time.time()
+    with SESSIONS_LOCK:
+        idle = [(s._last_touch, sid) for sid, s in SESSIONS.items()
+                if s.status != "running" and now - s._last_touch > SESSION_IDLE_TTL]
+        idle.sort()
+        for _, sid in idle:
+            SESSIONS.pop(sid, None)
+        finished = sorted(((s._last_touch, sid) for sid, s in SESSIONS.items()
+                           if s.status != "running"))
+        while MAX_SESSIONS_MEM > 0 and len(finished) > MAX_SESSIONS_MEM:
+            _, sid = finished.pop(0)
+            SESSIONS.pop(sid, None)
+
+
+def prune_archives():
+    """按天数 + 份数清理最旧归档;返回删除的文件名列表。正在采集的会话不动。"""
+    try:
+        names = [fn for fn in os.listdir(DATA_DIR) if fn.endswith(".json")]
+    except OSError:
+        return []
+    items = []
+    for fn in names:
+        try:
+            st = os.stat(os.path.join(DATA_DIR, fn))
+        except OSError:
+            continue
+        items.append((st.st_mtime, st.st_size, fn))
+    items.sort()
+    cutoff = (time.time() - DATA_KEEP_DAYS * 86400) if DATA_KEEP_DAYS > 0 else None
+    removed = []
+    with SESSIONS_LOCK:
+        live = set(SESSIONS)
+    keep = [it for it in items if it[2][:-5] in live]
+    cand = [it for it in items if it[2][:-5] not in live]
+    for mt, _sz, fn in cand:
+        over_cnt = DATA_KEEP_MAX > 0 and (len(cand) - len(removed) + len(keep)) > DATA_KEEP_MAX
+        expired = cutoff is not None and mt < cutoff
+        if not (over_cnt or expired):
+            continue
+        try:
+            os.remove(os.path.join(DATA_DIR, fn))
+        except OSError:
+            continue
+        invalidate_session_cache(fn[:-5])
+        removed.append(fn)
+    return removed
+
+
+def data_usage():
+    total, count = 0, 0
+    try:
+        for fn in os.listdir(DATA_DIR):
+            if fn.endswith(".json"):
+                try:
+                    total += os.path.getsize(os.path.join(DATA_DIR, fn))
+                    count += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return {"count": count, "bytes": total}
+
+
 def list_sessions():
+    evict_idle_sessions()
     out = {}
     with SESSIONS_LOCK:
         for sid, s in SESSIONS.items():
@@ -1648,12 +1832,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/devices":
             return self._json({"adb": ADB, "devices": adb_devices()})
         if p == "/api/sessions":
-            return self._json({"sessions": list_sessions()})
+            return self._json({"sessions": list_sessions(), "storage": data_usage()})
         if p == "/api/session":
             sid = q.get("id", [""])[0]
             with SESSIONS_LOCK:
                 s = SESSIONS.get(sid)
             if s:
+                s.touch()
                 since = max(0, int(q.get("since", ["0"])[0]))
                 n = len(s.samples)
                 # 增量轮询:只回传新增样本 + 轻量 meta;无新增时返回空数组(极小报文)
@@ -1728,7 +1913,9 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="asperf_{sid}{suffix}.csv"'})
             return
         if p == "/api/thresholds":
-            return self._json({"thresholds": DEFAULT_THRESHOLDS})
+            # 标签随阈值一起下发,前端不再硬编码中文名
+            return self._json({"thresholds": DEFAULT_THRESHOLDS,
+                               "labels": THRESHOLD_LABELS})
         if p == "/api/compare":
             a, b = q.get("a", [""])[0], q.get("b", [""])[0]
             key = self._cache_key("cmp", a, b, self._data_version(a), self._data_version(b))
@@ -1761,6 +1948,7 @@ class Handler(BaseHTTPRequestHandler):
         with SESSIONS_LOCK:
             s = SESSIONS.get(sid)
         if s:
+            s.touch()
             return {"meta": s.to_meta(), "samples": s.samples}
         return load_archived(sid)
 
@@ -2029,6 +2217,24 @@ def main():
     if srv is None:
         print(f"错误: {args.port}~{args.port + 19} 端口均不可用,请用 --port 指定其他端口。")
         sys.exit(1)
+
+    removed = prune_archives()
+    if removed:
+        print(f"已按保留策略清理 {len(removed)} 份历史归档"
+              f"(>{DATA_KEEP_DAYS}天 或 超出 {DATA_KEEP_MAX} 份)。")
+    usage = data_usage()
+    print(f"归档占用: {usage['count']} 份 / {usage['bytes'] / 1048576.0:.1f} MB")
+
+    def _housekeeping():
+        while True:
+            time.sleep(300)
+            try:
+                evict_idle_sessions()
+                prune_archives()
+            except Exception:
+                pass
+
+    threading.Thread(target=_housekeeping, daemon=True).start()
 
     url = f"http://{show_host}:{port}"
     print(f"ASPerf 服务已启动: {url}  (adb: {ADB or '未找到'})")

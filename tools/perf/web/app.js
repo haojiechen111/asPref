@@ -384,16 +384,13 @@ async function loadDevices() {
 $("refreshDev").addEventListener("click", loadDevices);
 
 // ---------------- 阈值 ----------------
-const TH_LABELS = {
-  cpu_avg: "整机CPU均值 %", cpu_peak: "整机CPU峰值 %", mem_used_peak_pct: "内存占用峰值 %",
-  temp_peak: "最高温度 °C", fps_min: "最低 FPS", janky_avg_pct: "平均卡顿率 %",
-  proc_cpu_avg: "进程CPU均值 %(单核)", proc_rss_peak_mb: "进程RSS峰值 MB",
-  psi_cpu_some_avg10: "CPU压力 avg10", psi_io_full_avg10: "IO阻塞 avg10",
-};
+// 中文标签由后端 /api/thresholds 下发(单一来源);此处仅作离线兜底。
+let TH_LABELS = {};
 let defaultTh = {};
 async function initThresholds() {
   const r = await api("/api/thresholds");
   defaultTh = r.thresholds || {};
+  if (r.labels && Object.keys(r.labels).length) TH_LABELS = r.labels;
   $("thGrid").innerHTML = Object.keys(defaultTh).map((k) =>
     `<label>${esc(TH_LABELS[k] || k)}<input type="number" step="0.1" data-th="${k}" placeholder="${defaultTh[k]}"></label>`).join("");
 }
@@ -529,9 +526,7 @@ $("startBtn").addEventListener("click", async () => {
   $("alertList").innerHTML = '<div class="muted">暂无告警</div>';
   $("startBtn").disabled = true; $("stopBtn").disabled = false;
   $("runState").textContent = "采集中 " + sid;
-  clearInterval(pollTimer);
-  pollTimer = setInterval(poll, 1000);
-  poll();
+  startPolling();
 });
 $("stopBtn").addEventListener("click", async () => {
   if (!sid) return;
@@ -540,38 +535,82 @@ $("stopBtn").addEventListener("click", async () => {
   $("runState").textContent = "已停止,归档中…";
 });
 
-let pollBusy = false;
+// ---------------- 自适应轮询 ----------------
+// 用 setTimeout 链替代固定 setInterval:间隔取服务端建议的 next_poll_ms(跟随采样周期与 adb 耗时),
+// 页面隐藏时退避到最长 30s,避免后台标签页持续压 adb。pollTimer 非 null 即代表"轮询进行中"。
+let pollBusy = false, pollBackoff = 0;
+const POLL_MIN_MS = 500, POLL_MAX_MS = 10000, POLL_HIDDEN_MS = 30000;
+
+function pollDelay() {
+  const suggested = meta && Number(meta.next_poll_ms);
+  let ms = suggested > 0 ? suggested : Math.max(POLL_MIN_MS, ((meta && meta.interval) || 1) * 800);
+  ms = Math.min(POLL_MAX_MS, Math.max(POLL_MIN_MS, ms));
+  return document.hidden ? POLL_HIDDEN_MS : ms;
+}
+
+function stopPolling() {
+  if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function schedulePoll(delay) {
+  stopPolling();
+  if (!sid) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    const res = await poll();
+    // poll 内部若判定会话结束/出错会置 polling=false,此时不再续期
+    if (!polling || !sid) return;
+    // 网络抖动时指数退避(上限 30s),恢复后自动回到建议间隔
+    pollBackoff = res && res.retry ? Math.min(POLL_HIDDEN_MS, (pollBackoff || pollDelay()) * 2) : 0;
+    schedulePoll(pollBackoff || pollDelay());
+  }, delay == null ? pollDelay() : delay);
+}
+
+let polling = false;
+function startPolling() {
+  polling = true;
+  schedulePoll(0);
+}
+
 async function poll() {
-  if (!sid || pollBusy) return;
+  if (!sid || pollBusy) return { ok: false };
   // 页面不可见时不拉数据、不渲染,回到前台由 visibilitychange 立即补一次
-  if (document.hidden) return;
+  if (document.hidden) return { ok: false };
   pollBusy = true;
   try {
     const r = await api(`/api/session?id=${encodeURIComponent(sid)}&since=${since}&asince=${alertSeq}`);
     if (r.error) {
-      if (r.error === "network") return;              // 网络抖动:保留轮询,等恢复
-      $("runState").textContent = r.error; clearInterval(pollTimer); pollTimer = null;
+      if (r.error === "network") return { ok: false, retry: true };   // 网络抖动:退避后重试
+      $("runState").textContent = r.error; polling = false; stopPolling();
       $("startBtn").disabled = false; $("stopBtn").disabled = true;
-      return;
+      return { ok: false };
     }
     // light meta 只含高频字段,合并进本地完整 meta(保留 thresholds/device_info 等)
     if (r.meta) meta = Object.assign({}, meta || {}, r.meta);
     meta = meta || {};
     if (r.samples && r.samples.length) {
+      // 服务端内存样本有上限,超出后最旧样本被丢弃:此时本地游标必须按 total 回退重拉,
+      // 否则 since > total 会导致后续永远拿不到新数据。
+      const total = typeof r.total === "number" ? r.total : since + r.samples.length;
+      const base = Math.max(0, total - r.samples.length);   // 本批样本在服务端滑窗中的起始序号
+      if (base < since) {
+        // 服务端已丢弃部分旧样本:本地整体重置后重放本批,保证时间轴与全局序号连续
+        samples = []; droppedBase = Math.max(droppedBase, base); sessionT0 = null; chartState.clear();
+      }
       pushSamples(r.samples);
-      // 用服务端 total 校正游标,避免丢包/重启导致的错位
-      since = typeof r.total === "number" ? r.total : since + r.samples.length;
+      since = total;
     }
     mergeAlerts(r.meta && r.meta.alerts, r.meta && r.meta.alert_seq);
     scheduleRender();
     renderAlerts(alertsBuf);
     if (meta.status !== "running") {
-      clearInterval(pollTimer); pollTimer = null;
+      polling = false; stopPolling();
       $("startBtn").disabled = false; $("stopBtn").disabled = true;
       $("runState").textContent = `${meta.status}${meta.error ? " · " + meta.error : ""} · 共 ${droppedBase + samples.length} 样本`;
       toast(meta.error ? ("采集结束:" + meta.error) : "采集完成,已归档", meta.error ? "error" : "ok");
       loadSessions();
     }
+    return { ok: true };
   } finally { pollBusy = false; }
 }
 
@@ -826,7 +865,7 @@ window.addEventListener("resize", debounce(() => {
 // 回到前台立即补一次数据与渲染(后台期间已暂停轮询)
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  if (pollTimer) poll(); else scheduleRender();
+  if (polling) { schedulePoll(0); } else scheduleRender();
 });
 
 // ---------------- 多进程曲线对比(实时 / 历史共用) ----------------
@@ -959,7 +998,7 @@ async function refreshDrill() {
 }
 $("drillClear").addEventListener("click", closeDrill);
 $("drillClose").addEventListener("click", closeDrill);
-setInterval(() => { if (pollTimer && drillSet.size && !document.hidden) refreshDrill(); }, 3000);
+setInterval(() => { if (polling && drillSet.size && !document.hidden) refreshDrill(); }, 3000);
 
 // ---------------- 全局快捷键 ----------------
 // S 开始/停止 · 1/2/3 切页签 · T 主题 · / 聚焦进程过滤 · Esc 关闭下钻。
@@ -982,7 +1021,7 @@ document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if (k === "t") { toggleTheme(); e.preventDefault(); return; }
   if (k === "s") {
-    const b = pollTimer ? $("stopBtn") : $("startBtn");
+    const b = polling ? $("stopBtn") : $("startBtn");
     if (!b.disabled) b.click();
     e.preventDefault(); return;
   }
@@ -1287,9 +1326,7 @@ $("cmpBtn").addEventListener("click", async () => {
       droppedBase = 0; sessionT0 = null; chartState.clear(); resetAlerts(); closeDrill();
       $("startBtn").disabled = true; $("stopBtn").disabled = false;
       $("runState").textContent = "已接管运行中的采集 " + sid;
-      clearInterval(pollTimer);
-      pollTimer = setInterval(poll, 1000);
-      poll();
+      startPolling();
     }
   } catch (e) { /* 忽略 */ }
 })();

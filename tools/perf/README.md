@@ -75,7 +75,17 @@ CPU 有三套口径,**不要混用**:
 - `cpu_total.total`:整机 CPU%,由 `/proc/stat` jiffies 差分算出,`busy = total - idle - iowait`,范围 0~100。
 - `cpu_norm`:进程 CPU%,来自 `top` 的 `%CPU`,**单核口径,多线程进程可以 >100%**。
 - `cpu_sys`:`cpu_norm / ncpu`,换算成整机占比,便于和整机 CPU 对齐看。
-- `cpu_proc`:由 `/proc/<pid>/stat` 的 utime+stime 差分 ÷ USER_HZ(100) ÷ 真实 Δt 得到,独立于 top,用于交叉校验。
+- `cpu_proc`:由 `/proc/<pid>/stat` 的 utime+stime 差分 ÷ USER_HZ ÷ 真实 Δt 得到,独立于 top,用于交叉校验。
+
+### 设备常量自动探测
+
+页大小与内核节拍**不再写死**。会话启动时执行一次 `getconf PAGESIZE` / `getconf CLK_TCK`,按设备 serial 缓存:
+
+- 页大小合法区间 1KB~1MB 且为 1024 整数倍,否则回退 4KB;
+- USER_HZ 合法区间 10~10000,否则回退 100;
+- 探测失败(无 getconf / 输出异常)静默回退默认值,不影响采集。
+
+因此在 **16KB 页**(Android 15+ 部分机型)与 **HZ=250/300** 的内核上,RSS 与 `cpu_proc` 不会再出现 4× / 2.5× 的系统性偏差。实际取值可在会话 meta 的 `page_kb` / `user_hz` 中查看。
 
 其他要点:
 
@@ -85,7 +95,9 @@ CPU 有三套口径,**不要混用**:
 - 温度:`/sys/class/thermal/thermal_zone*/temp`,>1000 视为毫摄氏度自动除 1000,并过滤 -40~150°C 之外的脏值。
 - 压力:PSI `/proc/pressure/{cpu,memory,io}` 的 avg10。
 - PID 复用保护:比对 `/proc/<pid>/stat` 的 starttime(field 22),不一致则丢弃该次差分,避免把新进程的历史 jiffies 当成增量。
+- 目标 PID 一律 `int()` 强转后再拼进 shell 命令,非法/非正数直接丢弃,杜绝命令注入面。
 - 采集连续失败 3 次自动停止,不会空转。
+- **采样健康度计数**:每轮记录真实耗时 `last_cost_ms`;超过目标间隔记一次 `overruns`;等待时间按 `max(0.2, interval - 本轮耗时)` 自适应,避免慢机型上越采越挤。
 
 ## 阈值与准入判定
 
@@ -115,12 +127,12 @@ GET:
 | 路径 | 参数 | 返回 |
 |---|---|---|
 | `/api/devices` | — | `{adb, devices:[serial]}` |
-| `/api/sessions` | — | `{sessions:[meta]}` |
+| `/api/sessions` | — | `{sessions:[meta], storage:{count,bytes}}`,storage 为归档目录占用 |
 | `/api/session` | `id`,`since` | `{meta, samples, since}`,`since` 为增量游标 |
 | `/api/summary` | `id`,`start`,`end` | 统计摘要 + verdict |
 | `/api/trend` | `id`,`name`,`start`,`end` | 进程趋势。`name` 支持逗号分隔多进程(去重后取前 8 个),返回 `{trends:[{name,points}]}`;**单进程时额外平铺 `name`/`points` 保持旧契约兼容**。每进程最多 600 点 |
 | `/api/csv` | `id`,`proc`,`start`,`end` | CSV 附件(带 BOM,Excel 直开) |
-| `/api/thresholds` | — | `{thresholds:{...}}` |
+| `/api/thresholds` | — | `{thresholds:{...}, labels:{key:中文名}}`,标签由后端单一来源下发,前端不再硬编码 |
 | `/api/compare` | `a`,`b` | 整机 Δ + 进程 Δ + 双方 verdict |
 | `/api/export` | `id`,`start`,`end` | 自包含离线 HTML 报告(内嵌 SVG,可直接发给他人) |
 
@@ -139,12 +151,34 @@ CSV:不带 `proc` 导出整机 25 列;带 `proc=<进程名>` 导出该进程 12 
 ```
 tools/perf/
 ├── server.py            # 采集 + 统计 + HTTP 服务(单文件)
-├── start_perf.command   # macOS 双击启动
+├── start_perf.sh/.command/.bat  # 各平台启动入口
+├── run_tests.sh         # 单测入口(零依赖)
+├── tests/               # test_parsers.py / test_runtime.py
 ├── web/                 # index.html / app.js / style.css(原生,无构建)
 └── data/{id}.json       # 会话归档(已 gitignore)
 ```
 
 会话结束即落盘 JSON,重启服务后历史仍可查。删除会话会同时删掉归档文件。
+
+### 内存与磁盘治理
+
+长跑与长期使用下有三重防线,**全部可用环境变量调整,设为 `0` 表示关闭该策略**:
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `ASPERF_MAX_SAMPLES` | 7200 | 单会话常驻样本上限,超出丢弃最旧并累加 `dropped` |
+| `ASPERF_SESSION_TTL` | 3600 | 已结束会话的空闲存活秒数,到期从内存卸载(归档仍在) |
+| `ASPERF_MAX_SESSIONS` | 8 | 内存中最多保留的会话数,按最近访问淘汰 |
+| `ASPERF_ARCHIVE_CACHE_MB` | 96 | 归档原文 LRU 的**字节**上限(条数上限之外再加一维) |
+| `ASPERF_DATA_KEEP_DAYS` | 30 | 归档保留天数 |
+| `ASPERF_DATA_KEEP_MAX` | 200 | 归档保留份数,超出删最旧 |
+
+要点:
+
+- **运行中的会话永不被淘汰、永不被清理**,即使超过 TTL 或份数上限;
+- 每次访问 `/api/session`、`/api/data` 都会 `touch()` 刷新活跃时间,正在看的会话不会被踢;
+- 服务启动时清理一次,之后每 5 分钟后台 housekeeping 线程再清理一次,启动日志打印删除清单与当前占用;
+- 样本被滑窗丢弃后,前端用 `total - samples.length` 反推基准游标,发现服务端已丢弃则整体重置本地缓冲,**保证全局序号与时间轴连续**,不会出现曲线跳变。
 
 ## 性能优化(v3)
 
@@ -173,7 +207,7 @@ tools/perf/
 
 - **gzip**:响应 >1KB 且客户端支持时压缩。`/api/session` 全量 **967768B → 111263B(-88.5%)**;`app.js` **44018B → 15010B(-66%)**。
 - **ETag / 304**:静态资源用 `mtime-size` 生成 ETag,命中 `If-None-Match` 直接返回 **304 / 0 字节**。
-- **四级 LRU 缓存**:静态资源、归档原文、会话 meta、统计结果。结果缓存键包含数据版本(运行中用样本数、归档用 mtime+size),不会读到旧统计。`/api/summary` **19.7ms → 1.6ms**,`/api/trend` 约 2×。
+- **四级 LRU 缓存**:静态资源、归档原文、会话 meta、统计结果。结果缓存键包含数据版本(运行中用样本数、归档用 mtime+size),不会读到旧统计。`/api/summary` **19.7ms → 1.6ms**,`/api/trend` 约 2×。归档缓存额外受**字节上限**约束(默认 96MB,按文件实际大小计量),单条超大也至少保留一份以免永远读不到。
 - **增量协议**:`/api/session?since=&asince=` 只回传新样本与新告警;meta 提供轻量形态。
 - **原子落盘**:归档先写 `.tmp` 再 `os.replace`,避免半截 JSON。
 
@@ -185,6 +219,15 @@ tools/perf/
 - 有界时间窗口 + 最多 240 点抽稀 + 3600 样本环形上限,长跑不泄漏。
 - 进程表**行级 diff**(11 列逐格比较后才写 DOM)、事件委托、输入 debounce、sparkline 签名跳绘。
 - 渲染调度三重保险:`requestAnimationFrame` + `document.hidden` 时同步渲染 + **250ms 兜底定时器**。修复了"切后台再回来界面永久冻结"(rAF 被暂停导致 pending 标志无法复位)的真实缺陷。
+
+### 自适应轮询
+
+数据拉取由固定 `setInterval` 改为 **`setTimeout` 链**,节奏由服务端与页面状态共同决定:
+
+- 服务端在 meta 中下发 `next_poll_ms = clamp(500, 10000, max(interval×800, 本轮耗时×1.1))`,采集慢就自动放慢轮询,不再空转打请求;
+- 页面切到后台降到 **30s** 一次,回到前台立即补一次(`schedulePoll(0)`);
+- 网络失败按 **指数退避**(每次翻倍,上限 30s),恢复后立刻回到正常节奏;
+- 用独立的 `polling` 布尔判活而非定时器句柄(`setTimeout` 回调期间句柄为空,旧判据会误判为已停止),杜绝重复调度与"停不下来"。
 
 ### 采集自身进程剔除
 
@@ -213,6 +256,25 @@ adb 链路上的 `adbd` 及其后代(`sh -c`、`top`、`process-tracker` 等)与
 - **读不到 ≠ 没负载**:`detect_unavailable()` 对 thermal / psi / freq / fd / proc_io / gfx / pkg_mem / samples 八类做结构化判定,输出 `{key,label,reason}`,在摘要、离线报告与前端「本设备不可用指标」折叠区三处显式说明原因。
 
 ## 质量验证
+
+### 单元测试(离线,无需真机)
+
+```bash
+bash tools/perf/run_tests.sh        # 详细输出
+bash tools/perf/run_tests.sh -q     # 精简输出
+# 等价于: python3 -m unittest discover -s tools/perf/tests
+```
+
+脚本自动挑选 Python ≥3.8,**零第三方依赖**,当前 **56 例全绿**:
+
+| 文件 | 例数 | 覆盖 |
+|---|---|---|
+| `tests/test_parsers.py` | 30 | `/proc/stat`、`/proc/<pid>/stat`(含 comm 带空格/括号)、meminfo、smaps_rollup、status、PSI、thermal、top 列名回退、gfxinfo、freq、计数器回绕钳制等解析层 |
+| `tests/test_runtime.py` | 26 | 设备常量探测(16KB/250Hz、非法值回退、按 serial 缓存)、pid 注入过滤、`next_poll_ms` 上下限、LRU 条数+字节双限额、会话 TTL/数量淘汰(running 永不淘汰)、归档过期/份数清理(在册会话受保护)、`data_usage`、阈值标签与键一致性 |
+
+所有 adb 调用以桩函数替换,归档清理用临时目录,**不会碰真实 `data/`**。
+
+### 历史行为级验证
 
 - v2 阶段用覆盖全部字段的 mock 会话做过端到端回归,**32 项断言全部通过**(会话列表 / 阈值 / 摘要完整性 / 区间切片 / 进程趋势 / CSV 列数与 BOM / 离线报告 SVG 与告警 / 双次对比 Δ / 静态资源)。
 - v3 阶段改为**真机 + headless 行为级验证**:Chrome headless 加载真实页面并执行断言脚本,核对主题切换、页签与快捷键、输入态守卫、sparkline 尺寸自适应、卡片分级与阈值回落、Toast 层级、粘性表头、进程表行列数等 30 余项;并用 `curl -w` 量化 gzip / ETag / 缓存收益。
